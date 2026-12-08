@@ -1,0 +1,65 @@
+name: Weekly report
+
+# Writes the no-AI "Week in Review" (web page and PDF) into reports/, commits it, then republishes the site.
+# The weekly commit also keeps GitHub from pausing the hourly schedule after 60 quiet days.
+on:
+  schedule:
+    - cron: "0 14 * * 6"  # Saturdays 14:00 UTC: 9 a.m. Eastern in winter, 10 a.m. in summer
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write  # to start the publish workflow
+
+concurrency:
+  group: engine
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Restore engine cache
+        uses: actions/cache/restore@v6
+        with:
+          path: cache
+          key: engine-${{ github.run_id }}
+          restore-keys: engine-
+
+      - name: Build data
+        env:
+          MT_SEC_CONTACT: ${{ secrets.SEC_CONTACT }}
+        run: python -m engine.build --out site/data --cache cache
+
+      - name: Save engine cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: cache
+          key: engine-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Write the Week in Review (PDF via the runner's Chrome)
+        run: python -m engine.weekly --data site/data --cache cache --out reports
+
+      - name: Commit the report
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add reports
+          if git diff --cached --quiet; then echo "Nothing new to commit"; exit 0; fi
+          week=$(python -c 'import json; print(json.load(open("reports/index.json"))["reports"][0]["week_end"])')
+          git commit -m "Week in Review, week ending $week"
+          git pull --rebase --autostash
+          git push
+
+      - name: Publish the site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run refresh.yml -R "$GITHUB_REPOSITORY" --ref main

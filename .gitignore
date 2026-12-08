@@ -1,0 +1,18 @@
+# Engine working files (rebuilt every run; the cloud keeps its own copy in the Actions cache)
+cache/
+site/data/
+site/reports/
+
+# Windows build outputs (published as GitHub Release files instead)
+build/
+dist/
+release/
+*.spec
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Local tool settings
+.claude/

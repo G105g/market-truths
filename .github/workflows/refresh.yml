@@ -1,0 +1,84 @@
+name: Refresh data and publish
+
+# Runs the data engine and publishes the phone app (GitHub Pages).
+# GitHub may start scheduled runs some minutes late; the app is built to tolerate up to an hour.
+on:
+  schedule:
+    - cron: "7 * * * 1-5"    # every hour at :07 on weekdays (UTC)
+    - cron: "7 */3 * * 0,6"  # every 3 hours on weekends
+  push:
+    branches: [main]
+    paths: ["site/**", "engine/**", ".github/workflows/refresh.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: write  # to prune old engine caches
+
+concurrency:
+  group: engine
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Restore engine cache (last good copies, history, hourly snapshots)
+        uses: actions/cache/restore@v6
+        with:
+          path: cache
+          key: engine-${{ github.run_id }}
+          restore-keys: engine-
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -t .
+
+      - name: Build data
+        env:
+          MT_SEC_CONTACT: ${{ secrets.SEC_CONTACT }}
+        run: python -m engine.build --out site/data --cache cache
+
+      - name: Save engine cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: cache
+          key: engine-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Prune old engine caches (keep the newest 6)
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list -R "$GITHUB_REPOSITORY" --key engine- --sort created_at --order desc --limit 100 --json id --jq '.[6:][].id' \
+            | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY"
+
+      - name: Add weekly reports
+        run: |
+          if [ -d reports ]; then mkdir -p site/reports && cp -R reports/. site/reports/; fi
+
+      - uses: actions/configure-pages@v6
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
