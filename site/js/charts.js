@@ -765,6 +765,74 @@
   }
 
   /**
+   * Move through history on the chart itself: drag it sideways (mouse, pen or finger), scroll sideways (a trackpad,
+   * or Shift with the mouse wheel), and zoom with Ctrl and the wheel or a trackpad pinch. An up-and-down wheel still
+   * scrolls the page, an up-and-down swipe still scrolls on a phone, and a tap still shows the hover box.
+   * o: {win (shared array), clamp(a, b), minSpan(t), plot() -> {left, pw} or null, timeAt(px), changed(final), dragging(on)}
+   */
+  function addPan(box, o) {
+    let drag = null, wheelT = 0;
+    const set = (a, b) => {
+      const c = o.clamp(a, b);
+      if (c[0] === o.win[0] && c[1] === o.win[1]) return;
+      o.win[0] = c[0]; o.win[1] = c[1];
+      o.changed(false);
+    };
+    box.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !o.plot()) return;
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, w: o.win.slice(), moved: false };
+    });
+    box.addEventListener('pointermove', (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const dx = e.clientX - drag.x;
+      if (!drag.moved) {
+        // a few pixels of slack, and mostly sideways, so a tap or a page scroll is not taken for a drag
+        if (Math.abs(dx) < 6 || Math.abs(dx) < Math.abs(e.clientY - drag.y)) return;
+        drag.moved = true;
+        try { box.setPointerCapture(e.pointerId); } catch (err) { /* the pointer is already gone */ }
+        box.classList.add('panning');
+        o.dragging(true);
+      }
+      const p = o.plot();
+      if (!p) return;
+      const dt = -dx / p.pw * (drag.w[1] - drag.w[0]);   // dragging to the right goes back in time
+      set(drag.w[0] + dt, drag.w[1] + dt);
+    });
+    const end = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const moved = drag.moved;
+      drag = null;
+      box.classList.remove('panning');
+      if (moved) { o.dragging(false); o.changed(true); }
+    };
+    box.addEventListener('pointerup', end);
+    box.addEventListener('pointercancel', end);
+    box.addEventListener('wheel', (e) => {
+      const p = o.plot();
+      if (!p) return;
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? p.pw : 1;   // lines or pages, in pixels
+      let dx = e.deltaX * unit, dy = e.deltaY * unit;
+      const span = o.win[1] - o.win[0];
+      if (e.ctrlKey) {
+        // zoom around the point under the pointer; wheel toward you (or pinch in) shows more years
+        e.preventDefault();
+        const px = e.clientX - box.getBoundingClientRect().left;
+        const t = o.timeAt(px), r = Math.max(0, Math.min(1, (t - o.win[0]) / (span || 1)));
+        const ns = Math.max(Math.min(span, o.minSpan(t)), span * Math.exp(Math.max(-0.5, Math.min(0.5, dy * 0.002))));
+        set(t - r * ns, t - r * ns + ns);
+      } else {
+        if (e.shiftKey && !dx) { dx = dy; dy = 0; }
+        if (Math.abs(dx) <= Math.abs(dy)) return;
+        e.preventDefault();
+        const dt = dx / p.pw * span;
+        set(o.win[0] + dt, o.win[1] + dt);
+      }
+      clearTimeout(wheelT);
+      wheelT = setTimeout(() => o.changed(true), 300);
+    }, { passive: false });
+  }
+
+  /**
    * One yield as candlesticks (or a close line) over a time window, with the overview strip below.
    * cfg: {tiers (encoded), name, fmt(v), axisFmt(v, dp), window: [t0, t1], mode: 'candles'|'line', eras?, gaps?: [[ms, ms]],
    *       onWindow?([t0, t1]), height?}
@@ -904,12 +972,19 @@
       idx = -1; tip.hidden = true;
       if (state && state.xh) state.xh.setAttribute('visibility', 'hidden');
     }
+    let panning = false;
     function fromPointer(e) {
-      if (!state) return;
+      if (!state || panning) return;
       const px = e.clientX - box.getBoundingClientRect().left;
       if (px < state.left - 6 || px > state.left + state.pw + 6) { hideTip(); return; }
       show(Math.floor((px - state.left) / state.slot));
     }
+    // registered before the hover box, so a drag hides the box instead of moving it
+    addPan(box, { win, clamp, minSpan,
+      plot: () => (state && cur ? state : null),
+      timeAt: (px) => cur.bars[Math.max(0, Math.min(state.n - 1, Math.floor((px - state.left) / state.slot)))].t,
+      changed: (final) => { soon(); if (final && cfg.onWindow) cfg.onWindow(win.slice()); },
+      dragging: (on) => { panning = on; if (on) hideTip(); } });
     box.addEventListener('pointermove', fromPointer);
     box.addEventListener('pointerdown', fromPointer);
     box.addEventListener('pointerleave', hideTip);
@@ -1090,12 +1165,18 @@
       tip.style.top = '4px';
     }
     function hideTip() { idx = -1; tip.hidden = true; if (state && state.xh) state.xh.setAttribute('visibility', 'hidden'); }
+    let panning = false;
     function fromPointer(e) {
-      if (!state) return;
+      if (!state || panning) return;
       const px = e.clientX - box.getBoundingClientRect().left;
       if (px < state.left - 6 || px > state.left + state.pw + 6) { hideTip(); return; }
       show(Math.floor((px - state.left) / state.slot));
     }
+    addPan(box, { win, clamp, minSpan,
+      plot: () => state,
+      timeAt: (px) => times[Math.max(0, Math.min(state.n - 1, Math.floor((px - state.left) / state.slot)))],
+      changed: (final) => { soon(); if (final && cfg.onWindow) cfg.onWindow(win.slice()); },
+      dragging: (on) => { panning = on; if (on) hideTip(); } });
     box.addEventListener('pointermove', fromPointer);
     box.addEventListener('pointerdown', fromPointer);
     box.addEventListener('pointerleave', hideTip);

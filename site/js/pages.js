@@ -60,7 +60,7 @@
     const series = ids.map((x, i) => {
       const id = typeof x === 'string' ? x : x.id;
       const s = ser(id) || { name: id };
-      return { name: x.name || s.name, short: x.short, rows: fredRows(id, years).map((r) => [r[0], r[1] * (x.mult || 1)]), slot: i + 1 };
+      return { name: x.name || s.name, short: x.short, rows: fredRows(id, years).map((r) => [r[0], r[1] * (x.mult || 1)]), slot: x.slot || i + 1 };
     });
     return MT.chart.line({ series, ...opts });
   }
@@ -149,7 +149,7 @@
     if (page) el.removeAttribute('target');
     return el;
   }
-  const TILE_PAGE = { fedrange: 'fed', PCEPILFE: 'inflation', CPILFESL3: 'inflation', PAYEMS: 'jobs', UNRATE: 'jobs', '^TNX': 'fed',
+  const TILE_PAGE = { fedrange: 'fed', PCEPILFE: 'inflation', CPILFESL3: 'inflation', PAYEMS: 'jobs', UNRATE: 'jobs', '^TNX': 'yields?t=10Y',
     BAMLH0A0HYM2: 'credit', '^VIX': 'sentiment', '^GSPC': 'sentiment', '^IXIC': 'ai', '^SOX': 'memory', 'BZ=F': 'inflation',
     'DX-Y.NYB': 'inflation', 'BTC-USD': 'sentiment', failures: 'credit', tone: 'news' };
   const PILLAR_PAGE = { fed: 'fed', inflation: 'inflation', jobs: 'jobs', credit: 'credit', banks: 'credit', ai: 'ai', semis: 'memory',
@@ -619,16 +619,12 @@
         tile(lastMoveTile),
         next ? stile('Next Fed decision', `${fmt.wd(next.date)} ${fmt.md(next.date)}`, `${fmt.et(next.utc)} · ${fmt.until(next.utc) || ''}`, 'Federal Reserve') : null,
         ftile('EFFR', 'Effective fed funds rate'), ftile('SOFR', 'Overnight financing rate (SOFR)'),
-        ftile('DGS2', '2-year Treasury yield'), ftile('DGS10', '10-year Treasury yield'), ftile('DGS30', '30-year Treasury yield'),
+        ftile('DGS2', '2-year Treasury yield', 'yields?t=2Y'), ftile('DGS10', '10-year Treasury yield', 'yields?t=10Y'), ftile('DGS30', '30-year Treasury yield', 'yields?t=30Y'),
         ftile('MORTGAGE30US', '30-year mortgage rate')),
       h('div', { style: { height: '14px' } }),
       rangeRow('macro', [['1Y', 1], ['5Y', 5], ['10Y', 10]], 5, re),
       h('div', { class: 'grid cols-2' },
-        chartCard('Policy rate and Treasury yields', 'Percent. The policy line is the top of the Fed’s target range.',
-          seriesLine([{ id: 'DFEDTARU', name: 'Fed funds target, upper', short: 'Fed' }, { id: 'DGS2', name: '2-year', short: '2y' },
-            { id: 'DGS10', name: '10-year', short: '10y' }, { id: 'DGS30', name: '30-year', short: '30y' }],
-          { years: yrs, fmt: (v) => fmt.pct(v, 2), axisFmt: (v, dp) => fmt.n(v, dp) + '%', label: 'Fed funds target and Treasury yields' }),
-          h('div', null, fredFoot('DFEDTARU', 'DGS2', 'DGS10', 'DGS30'), MT.source(MT.link('Each yield on its own, with candles back to 1871 ›', '#/yields')))),
+        fedRatesCard(yrs),
         curveCard(),
         chartCard('Yield-curve spreads', 'Percentage points. Below zero means the curve is inverted, which has preceded past recessions.',
           seriesLine([{ id: 'T10Y2Y', name: '10-year minus 2-year', short: '10y−2y' }, { id: 'T10Y3M', name: '10-year minus 3-month', short: '10y−3m' }],
@@ -655,6 +651,40 @@
         'DFII10', 'THREEFYTP10', 'MORTGAGE30US', 'WALCL', 'WRESBAL', 'RRPONTSYD', 'M2SL'], { caption: 'Rates and Fed measures' })),
       footNote());
   };
+
+  /* The policy rate and three Treasury yields: one at a time, or all four together. Each keeps its color either way. */
+  const FED_LINES = [
+    { key: 'fed', id: 'DFEDTARU', label: 'Fed funds', name: 'Fed funds target, upper', short: 'Fed', slot: 1,
+      title: 'Fed funds target rate', sub: 'Percent. The top of the target range the Fed sets at its meetings.' },
+    { key: '2Y', id: 'DGS2', label: '2-year', name: '2-year', short: '2y', slot: 2, title: '2-year Treasury yield', sub: 'Percent, at the close.' },
+    { key: '10Y', id: 'DGS10', label: '10-year', name: '10-year', short: '10y', slot: 3, title: '10-year Treasury yield', sub: 'Percent, at the close.' },
+    { key: '30Y', id: 'DGS30', label: '30-year', name: '30-year', short: '30y', slot: 4, title: '30-year Treasury yield', sub: 'Percent, at the close.' },
+  ];
+  function fedRatesCard(yrs) {
+    const card = h('section', { class: 'card' });
+    function draw() {
+      const pick = MT.state.fedLine || '10Y';
+      const one = FED_LINES.find((x) => x.key === pick);
+      const shown = one ? [one] : FED_LINES;
+      // chips wrap on a narrow card, and each shows the color its line keeps
+      const pickers = [...FED_LINES.map((x) => [x.label, x.key, x]), ['All four', 'all', null]].map(([label, k, x]) => h('button', {
+        type: 'button', class: 'chip', 'aria-pressed': String(k === pick), onclick: () => { MT.state.fedLine = k; draw(); } },
+      x ? h('i', { class: `key c${x.slot}`, 'aria-hidden': 'true' }) : null, label));
+      const deep = one && one.key !== 'fed'
+        ? MT.link(`The ${one.label} over 100 years, or its full record if shorter, as candlesticks ›`, `#/yields?t=${one.key}&r=100Y`)
+        : MT.link('Each Treasury yield on its own, over its full record, as candlesticks ›', '#/yields');
+      MT.clear(card);
+      card.append(
+        h('header', null, h('h2', null, one ? one.title : 'Policy rate and Treasury yields'),
+          h('div', { class: 'sub' }, one ? one.sub : 'Percent. The policy line is the top of the Fed’s target range.')),
+        h('div', { class: 'ctrlrow', role: 'group', 'aria-label': 'Which rate to chart' }, h('span', { class: 'lbl' }, 'Show'), ...pickers),
+        seriesLine(shown.map((x) => ({ id: x.id, name: x.name, short: x.short, slot: x.slot })),
+          { years: yrs, fmt: (v) => fmt.pct(v, 2), axisFmt: (v, dp) => fmt.n(v, dp) + '%', label: one ? one.title : 'Fed funds target and Treasury yields' }),
+        h('div', null, fredFoot(...shown.map((x) => x.id)), MT.source(deep)));
+    }
+    draw();
+    return card;
+  }
 
   function curveCard() {
     const curves = L().curves || [];
@@ -701,6 +731,17 @@
     }
     const order = (Y.order || Object.keys(Y.tenors)).filter((k) => Y.tenors[k]);
     const st = MT.state.yieldsUi || (MT.state.yieldsUi = { view: '10Y', set: ['2Y', '10Y', '20Y', '30Y'], range: 1, mode: 'candles', win: null });
+    // a link can open one yield at a range (#/yields?t=10Y&r=100Y); it applies once, then the address goes back to plain
+    const qs = new URLSearchParams(location.hash.split('?')[1] || '');
+    if (qs.has('t') || qs.has('r')) {
+      const t = qs.get('t'), r = (qs.get('r') || '').toUpperCase();
+      if (t && (t === 'together' || Y.tenors[t])) st.view = t;
+      const rr = YRANGES.find(([l]) => l.toUpperCase() === r);
+      if (rr) st.range = rr[1];
+      else if (st.range == null) st.range = 1;
+      st.win = null;
+      history.replaceState(null, '', location.pathname + location.search + '#/yields');
+    }
     if (st.view !== 'together' && !Y.tenors[st.view]) st.view = order.includes('10Y') ? '10Y' : order[0];
     st.set = order.filter((k) => st.set.includes(k)).slice(0, YMAX);
     if (!st.set.length) st.set = order.slice(0, Math.min(YMAX, order.length));
@@ -776,11 +817,11 @@
       MT.clear(head);
       if (st.view === 'together') {
         head.append(h('h2', null, 'Yields together'),
-          h('div', { class: 'sub' }, 'Percent, closing yields as lines. The longest record sets the spacing; the 5-year and 20-year are dashed. Drag the strip under the chart to move through history.'));
+          h('div', { class: 'sub' }, 'Percent, closing yields as lines. The longest record sets the spacing; the 5-year and 20-year are dashed. Drag the chart sideways, or the strip under it, to move through history.'));
       } else {
         const t = Y.tenors[st.view];
         head.append(h('h2', null, `${YNAME[st.view]} Treasury yield`),
-          h('div', { class: 'sub' }, `Percent. ${t.name}. ${st.mode === 'line' ? 'Closing yields as a line.' : 'Each candle runs from the first yield of its period to the last; the wick shows the high and low.'} Drag the strip under the chart to move through history.`),
+          h('div', { class: 'sub' }, `Percent. ${t.name}. ${st.mode === 'line' ? 'Closing yields as a line.' : 'Each candle runs from the first yield of its period to the last; the wick shows the high and low.'} Drag the chart sideways, or the strip under it, to move through history.`),
           st.mode === 'line' ? null : h('div', { class: 'legend', style: { marginTop: '6px' } },
             h('span', null, h('i', { class: 'key cup', 'aria-hidden': 'true' }), 'Yield rose (hollow blue)'),
             h('span', null, h('i', { class: 'key cdn', 'aria-hidden': 'true' }), 'Yield fell (filled red)')));
@@ -882,6 +923,7 @@
         h('li', null, 'Where only closing yields exist (before late 1993 for the Cboe indexes, and always for the 2- and 20-year), a daily candle runs from one close to the next and has no wicks; weekly and longer candles span the highest and lowest close. Monthly-average stretches show averages, not the month’s actual first and last yields.'),
         h('li', null, 'The Treasury stopped publishing a 20-year yield from 1987 to September 1993; that stretch uses the long-term composite and is marked in the hover box. The together view uses monthly points whenever the window touches a gap like this.'),
         h('li', null, 'The 13-week bill index (^IRX) is quoted on a discount basis, so it reads a little below the Treasury’s 3-month par yield. Each Cboe index is checked against the Treasury curve on every update (Sources page).'),
+        h('li', null, 'To move through history, drag the chart sideways (swipe on a phone), drag the strip under it, or pick a range. On a computer, Shift with the mouse wheel or a sideways swipe on a trackpad also moves it, and Ctrl with the wheel or a pinch zooms in and out.'),
         h('li', null, `The together view shows up to ${YMAX} yields at once and keeps each one’s color and line style fixed, so a yield never changes look when others are added or removed.`)),
       MT.source('Sources: ', MT.link('Cboe', 'https://www.cboe.com/us/indices/'), ', ', MT.link('US Treasury', 'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView?type=daily_treasury_yield_curve'), ', FRED (',
         ['DGS2', 'DGS20', 'TB3MS', 'GS5', 'GS10', 'GS20', 'LTGOVTBD'].map((id, i) => [i ? ', ' : '', MT.link(id, `https://fred.stlouisfed.org/series/${id}`)]), '), ',
