@@ -1,14 +1,18 @@
 """Build the published data files.
 
-    python -m engine.build --out site/data --cache cache
+    python -m engine.build --out site/data --cache cache [--pace MINUTES | --pace cloud]
 
 Fetch every source (in parallel, from cache when fresh), cross-check, compute, and write
-latest.json, charts_macro.json, charts_markets.json, news.json and version.json.
+latest.json, charts_macro.json, charts_markets.json, news.json, odds.json, yields.json, lens.json
+and version.json. --pace is the expected time to the next build: prices, yields and news are kept
+a little less than that, so each build fetches fresh ones. A file whose content has not changed is
+left as it is, and version.json lists a short fingerprint of each file so pages reload only what changed.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import sys
@@ -16,7 +20,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import __version__, config, events, filings, newsproc, odds, scoreboard, sources
+from . import __version__, config, earnings, events, filings, lens, newsproc, odds, pace, scoreboard, sources, yields
 from . import compute as C
 from .util import Cache, Health, iso, parse_iso, to_et, utcnow
 
@@ -75,7 +79,9 @@ def validate(series: dict, markets: dict, cboe: dict, nyfed: dict, treasury: dic
         y = same_day(markets["BZ=F"]["_series"], br["date"])
         if y:
             gap = abs(y / br["value"] - 1) * 100
-            health.check("Brent: EIA spot vs ICE futures", gap <= 6, f"${br['value']:.2f} vs ${y:.2f} on {br['date']} ({gap:.1f}% apart; spot and futures differ)")
+            # Physical cargoes can trade well above or below the futures contract when supply is disrupted (10% and more
+            # in 2022), so this only catches gross errors: wrong units, a wrong series or a frozen feed.
+            health.check("Brent: EIA spot vs ICE futures", gap <= 15, f"${br['value']:.2f} vs ${y:.2f} on {br['date']} ({gap:.1f}% apart; spot and futures differ)")
     stale_m = [m["sym"] for m in markets.values() if (today - C.day(m["date"])).days > 5]
     health.check("Market prices updated within 5 days", not stale_m, ", ".join(stale_m) if stale_m else f"{len(markets)} symbols current")
     stale_f = [sid for sid, s in series.items() if s.get("stale")]
@@ -151,15 +157,23 @@ def quarter(s: str) -> str:
     return f"Q{(d.month - 1) // 3 + 1} {d.year}"
 
 
-def lens_rows(series, markets, baskets, failures, eqgdp, today, fred_rows):
+def lens_rows(series, markets, baskets, failures, eqgdp, today, fred_rows, shiller=None):
     rows = []
+    cape = next(((r[0], r[2]) for r in reversed(shiller or []) if r[2] is not None), None)
     for theme, then, live in LENS:
         now, is_live = LENS_STATIC.get(theme), False
-        if live == "equity_gdp" and eqgdp:
-            rank = ("the highest reading since the series began in 1951" if eqgdp["value"] >= eqgdp["max"]
-                    else f"higher than {eqgdp['pct_since_1951']:.0f}% of readings since 1951")
-            now = (f"US corporate equities are worth {eqgdp['value']:.0f}% of GDP, {rank} (Fed Z.1, {quarter(eqgdp['date'])}). "
-                   "CAPE itself is not available from a free keyless source.")
+        if live == "equity_gdp" and (eqgdp or cape):
+            parts = []
+            if cape:
+                pk = max(((r[2], r[0]) for r in shiller if r[2] is not None and r[0] < cape[0]), default=None)
+                parts.append(f"Shiller CAPE is {cape[1]:.1f} ({MON[int(cape[0][5:7]) - 1]} {cape[0][:4]})"
+                             + (f", against a record of {pk[0]:.1f} ({MON[int(pk[1][5:7]) - 1]} {pk[1][:4]})" if pk and pk[0] > cape[1]
+                                else ", a record") + ".")
+            if eqgdp:
+                rank = ("the highest reading since the series began in 1951" if eqgdp["value"] >= eqgdp["max"]
+                        else f"higher than {eqgdp['pct_since_1951']:.0f}% of readings since 1951")
+                parts.append(f"US corporate equities are worth {eqgdp['value']:.0f}% of GDP, {rank} (Fed Z.1, {quarter(eqgdp['date'])}).")
+            now = " ".join(parts)
             is_live = True
         elif live == "fed" and series.get("DFEDTARU", {}).get("value") is not None:
             ch = series["DFEDTARU"].get("chg_1y")
@@ -364,6 +378,7 @@ def changes_24h(prev: dict | None, series, markets, score) -> dict:
 
 def archive_news(cache: Cache, items: list[dict], now: dt.datetime, days: int = 8) -> list[dict]:
     arc = cache.load("news/archive") or {"items": []}
+    before = arc["items"]
     kept, seen = [], set()
     for it in arc["items"] + [dict(i) for i in items if i.get("time")]:
         it["outlet"] = newsproc.outlet_name(it["outlet"])  # one spelling per outlet, old entries included
@@ -373,24 +388,75 @@ def archive_news(cache: Cache, items: list[dict], now: dt.datetime, days: int = 
     arc["items"] = kept
     cutoff = iso(now - dt.timedelta(days=days))
     arc["items"] = [a for a in arc["items"] if a["time"] >= cutoff]
-    cache.save("news/archive", arc)
+    if arc["items"] != before:  # most quick refreshes bring no new headline
+        cache.save("news/archive", arc)
     return arc["items"]
+
+
+# ---------------------------------------------------------------- writing files
+
+SLOW_EVERY = 15  # minutes: the odds and the long lens rest on monthly history, so they are recomputed at most this often
+
+
+def fingerprint(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+
+
+def write_json(out: Path, name: str, obj, prev_stamps: dict) -> tuple[str, int, bool]:
+    """Write out/name.json unless its content is unchanged apart from a top-level "built" time.
+    Returns (fingerprint, size in bytes, written)."""
+    p = out / f"{name}.json"
+    obj = dict(obj)
+    built = obj.pop("built", None)
+    body = json.dumps(obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=str)
+    stamp = fingerprint(body)
+    if prev_stamps.get(name) == stamp and p.exists():
+        return stamp, p.stat().st_size, False
+    text = body if built is None else '{"built":' + json.dumps(built) + ("," + body[1:] if body != "{}" else "}")
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, p)
+    return stamp, p.stat().st_size, True
+
+
+def reusable(out: Path, name: str, prev: dict, now: dt.datetime, need: str) -> dict | None:
+    """The last odds.json or lens.json, when it was made by this version less than SLOW_EVERY minutes ago today (ET)."""
+    p = out / f"{name}.json"
+    if prev.get("version") != __version__ or not (prev.get("files") or {}).get(name) or not p.exists():
+        return None
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    t = parse_iso(d.get("built"))
+    if not t or need not in d or to_et(t).date() != to_et(now).date():
+        return None
+    return d if 0 <= (now - t).total_seconds() < SLOW_EVERY * 60 else None
 
 
 # ---------------------------------------------------------------- main build
 
-def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: bool = False, log=print) -> dict:
+def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: bool = False, log=print,
+          pace_min: float | None = None, runner: str = "manual", next_min: float | None = None) -> dict:
+    """pace_min: minutes between builds at this time of day (None means 15): live prices, yields and news are
+    kept a little less than that. next_min: minutes until the next build is expected (pages use it to tell late
+    data from data that is not yet due). runner: program, cloud or manual."""
     t0 = time.time()
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     cache, health = Cache(cache_dir), Health()
     now = utcnow()
     today = to_et(now).date()
+    every = float(pace_min) if pace_min else 15.0
+    try:
+        prev = json.loads((out / "version.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        prev = {}
 
     with ThreadPoolExecutor(max_workers=8) as ex:
         jobs = {
             "fred": ex.submit(sources.load_fred, cache, health, force),
-            "yahoo": ex.submit(sources.load_yahoo, cache, health, force),
+            "yahoo": ex.submit(sources.load_yahoo, cache, health, force, pace.live_ttl(every)),
             "cboe": ex.submit(sources.load_cboe, cache, health, force),
             "nyfed": ex.submit(sources.load_nyfed, cache, health, force),
             "treasury": ex.submit(sources.load_treasury, cache, health, force),
@@ -398,9 +464,11 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
             "cftc": ex.submit(sources.load_cftc, cache, health, force),
             "fomc": ex.submit(sources.load_fomc, cache, health, force),
             "bea": ex.submit(sources.load_bea, cache, health, force),
-            "feeds": ex.submit(sources.load_feeds, cache, health, force),
+            "feeds": ex.submit(sources.load_feeds, cache, health, force, pace.news_ttl(every)),
             "sec": ex.submit(sources.load_sec, cache, health, sec_contact, force),
             "history": ex.submit(sources.load_history, cache, health, force),
+            "fedcal": ex.submit(sources.load_fedcal, cache, health, force),
+            "auctions": ex.submit(yields.load_auctions, cache, health, force),
         }
         R = {}
         for k, f in jobs.items():
@@ -409,6 +477,11 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
             except Exception as e:  # noqa: BLE001 - one broken source must not stop the build
                 health.record(k, False, 0, f"crashed: {type(e).__name__}: {e}")
                 R[k] = None
+    try:
+        ylds = yields.load(cache, health, (R["treasury"] or {}).get("curve") or [], force, pace.live_ttl(every), pace.slow_ttl(every))
+    except Exception as e:  # noqa: BLE001 - the yields page is optional; the rest of the build goes on
+        health.record("Yahoo Finance (Treasury yields)", False, 0, f"crashed: {type(e).__name__}: {e}")
+        ylds = None
     log(f"fetched in {time.time() - t0:.1f}s")
 
     fred_rows, fred_stale = R["fred"] or ({}, {})
@@ -442,17 +515,32 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
     score = scoreboard.score_all(fred_rows, markets, cboe, baskets, (fdic or {}).get("list") or [],
                                  {"enabled": sec["enabled"], "late": sec["late"]}, today)
 
-    try:
-        odds_data = odds.compute(R["history"], markets.get("^GSPC"), fred_rows, today, iso(now))
-    except (ValueError, KeyError, ZeroDivisionError, TypeError, IndexError) as e:
-        health.check("Odds from history", False, f"{type(e).__name__}: {e}")
-        odds_data = None
+    odds_data = None if force else reusable(out, "odds", prev, now, "first_day")
+    odds_new = odds_data is None
+    if odds_new:
+        try:
+            odds_data = odds.compute(R["history"], markets.get("^GSPC"), fred_rows, today, iso(now), markets.get("^IXIC"))
+        except (ValueError, KeyError, ZeroDivisionError, TypeError, IndexError) as e:
+            health.check("Odds from history", False, f"{type(e).__name__}: {e}")
+            odds_data = None
     if odds_data:
         health.check("Odds: S&P 500 history since 1928", odds_data["first_day"] <= "1928-01-31" and odds_data["k"] >= 20,
                      f"daily closes {odds_data['first_day']} to {odds_data['last_day']}; "
                      f"{odds_data['pool']['months']} month-ends compared; {odds_data['k']} matches")
     elif R.get("history") is not None:
         health.check("Odds from history", False, "not enough history to compare")
+
+    lens_data = None if force else reusable(out, "lens", prev, now, "first_month")
+    lens_new = lens_data is None
+    if lens_new:
+        try:
+            lens_data = lens.compute(R["history"], markets.get("^GSPC"), fred_rows, today, iso(now))
+        except (ValueError, KeyError, ZeroDivisionError, TypeError, IndexError) as e:
+            health.check("Long lens", False, f"{type(e).__name__}: {e}")
+            lens_data = None
+    if lens_data:
+        health.check("Long lens: monthly history since 1871", lens_data["first_month"] <= "1871-12" and lens_data["k"] >= 3,
+                     f"{lens_data['pool']['months']} months compared; closest match {lens_data['matches'][0]['label']}")
 
     items, feed_status = R["feeds"] or ([], {})
     arc = archive_news(cache, items, now)
@@ -464,7 +552,13 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
         ti = newsproc.tone_index(arc, end, 24)
         tone_days.append({"date": to_et(end).date().isoformat(), **ti})
 
-    cal = events.build_calendar(R["fomc"] or [], R["bea"] or [], today)
+    earn_rows = earnings.plan(today, R["sec"] or {})
+    auctions = R["auctions"] or {"upcoming": [], "recent": []}
+    cal = events.build_calendar(R["fomc"] or [], R["bea"] or [], today, fedcal=R["fedcal"] or [], auctions=auctions, earn_rows=earn_rows)
+    for c in (ylds or {}).get("checks", []):
+        health.check(c["name"], c["ok"], c["detail"])
+    if ylds:
+        ylds["auctions"] = {"upcoming": auctions["upcoming"], "recent": auctions["recent"][:16]}
     eqgdp = equity_gdp(fred_rows)
     cftc = cftc_summary(R["cftc"])
     prev24 = snapshot_near(cache, now - dt.timedelta(hours=24))
@@ -494,7 +588,9 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
     latest = {
         "meta": {"version": __version__, "built": iso(now), "built_et": to_et(now).strftime("%Y-%m-%d %H:%M"),
                  "et_offset": to_et(now).utcoffset().total_seconds() / 3600, "today_et": today.isoformat(),
-                 "pages_url": config.PAGES_URL, "repo_url": config.REPO_URL, "seconds": round(time.time() - t0, 1)},
+                 "pages_url": config.PAGES_URL, "repo_url": config.REPO_URL, "seconds": round(time.time() - t0, 1),
+                 "pace_min": every, "next_min": float(next_min) if next_min else every, "runner": runner,
+                 "phase": pace.phase(now)},
         "tiles": tiles(series, markets, failures, tone24, today, fred_rows, vol),
         "score": score,
         "series": {k: _public(v) for k, v in series.items()},
@@ -510,7 +606,10 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
         "failures": failures,
         "filings": sec,
         "calendar": cal,
-        "lens": lens_rows(series, markets, baskets, failures, eqgdp, today, fred_rows),
+        "earnings": earn_rows,
+        "yields_live": {k: {"name": v["name"], **{x: v["q"].get(x) for x in ("last", "chg_bp", "session", "time", "high_since", "low_since")}}
+                        for k, v in ((ylds or {}).get("tenors") or {}).items() if v.get("q")},
+        "lens": lens_rows(series, markets, baskets, failures, eqgdp, today, fred_rows, (R["history"] or {}).get("shiller")),
         "releases_25h": releases,
         "changes_24h": changes_24h(prev24, series, markets, score),
         "changes_7d": changes_24h(prev7d, series, markets, score),
@@ -534,22 +633,25 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
     news = {"built": iso(now), "clusters": clusters[:150], "tone": {"now": tone24, "days": tone_days},
             "outlets": sorted({it["outlet"] for it in arc}), "headlines_48h": sum(c["n_items"] for c in clusters)}
 
-    def dump(name, obj):
-        p = out / name
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=str), encoding="utf-8")
-        os.replace(tmp, p)
-        return p.stat().st_size
-
-    sizes = {
-        "latest.json": dump("latest.json", latest),
-        "charts_macro.json": dump("charts_macro.json", charts_macro),
-        "charts_markets.json": dump("charts_markets.json", charts_markets),
-        "news.json": dump("news.json", news),
-        "odds.json": dump("odds.json", odds_data or {"available": False, "built": iso(now)}),
-        "version.json": dump("version.json", {"version": __version__, "built": iso(now)}),
-    }
-    summary = {"built": iso(now), "seconds": round(time.time() - t0, 1), "sizes": sizes,
+    prev_stamps = (prev.get("files") or {}) if prev.get("version") == __version__ else {}
+    stamps, sizes, written = {}, {}, []
+    parts = {"charts_macro": charts_macro, "charts_markets": charts_markets, "news": news,
+             "odds": odds_data or {"available": False, "built": iso(now)},
+             "yields": ylds or {"available": False, "built": iso(now)},
+             "lens": lens_data or {"available": False, "built": iso(now)}}
+    for name, obj in parts.items():
+        if name in ("odds", "lens") and not (odds_new if name == "odds" else lens_new):
+            stamps[name], sizes[name] = prev_stamps[name], (out / f"{name}.json").stat().st_size  # reused as it is
+            continue
+        stamps[name], sizes[name], w = write_json(out, name, obj, prev_stamps)
+        if w:
+            written.append(name)
+    latest["meta"]["files"] = stamps  # pages fetch each file by its fingerprint, so an unchanged one is not fetched again
+    latest["meta"]["seconds"] = round(time.time() - t0, 1)
+    _, sizes["latest"], _ = write_json(out, "latest", latest, {})
+    _, sizes["version"], _ = write_json(out, "version", {"version": __version__, "built": iso(now), "files": stamps}, {})
+    summary = {"built": iso(now), "seconds": round(time.time() - t0, 1), "sizes": sizes, "written": ["latest"] + written,
+               "pace_min": every,
                "sources_ok": latest["health"]["ok"], "sources_failed": latest["health"]["failed"],
                "checks_failed": [c for c in latest["health"]["checks"] if not c["ok"]],
                "series": sum(1 for s in series.values() if not s.get("missing")), "markets": len(markets),
@@ -563,11 +665,18 @@ def main(argv=None):
     ap.add_argument("--out", default="site/data")
     ap.add_argument("--cache", default="cache")
     ap.add_argument("--force", action="store_true", help="ignore cache freshness")
+    ap.add_argument("--pace", default=None, help="minutes until the next build, or 'cloud' for the GitHub schedule")
     args = ap.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     contact = os.environ.get("MT_SEC_CONTACT") or None
-    summary = build(args.out, args.cache, contact, args.force)
+    now = utcnow()
+    if args.pace == "cloud":
+        every, nxt, runner = pace.cloud_every(now), pace.cloud_next(now), "cloud"
+    else:
+        every, runner = (float(args.pace) if args.pace else None), "manual"
+        nxt = every
+    summary = build(args.out, args.cache, contact, args.force, pace_min=every, runner=runner, next_min=nxt)
     return 0 if summary["series"] and summary["markets"] else 1
 
 

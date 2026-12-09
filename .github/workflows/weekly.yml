@@ -1,7 +1,7 @@
 name: Weekly report
 
 # Writes the no-AI "Week in Review" (web page and PDF) into reports/, commits it, then republishes the site.
-# The weekly commit also keeps GitHub from pausing the hourly schedule after 60 quiet days.
+# The weekly commit also keeps GitHub from pausing the refresh schedule after 60 quiet days.
 on:
   schedule:
     - cron: "0 14 * * 6"  # Saturdays 14:00 UTC: 9 a.m. Eastern in winter, 10 a.m. in summer

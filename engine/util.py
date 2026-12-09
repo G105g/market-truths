@@ -8,11 +8,18 @@ import os
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from pathlib import Path
 
 from . import __version__
+
+try:  # use the operating system's certificate store when available (Windows fetches missing roots on demand)
+    import truststore
+    truststore.inject_into_ssl()
+except Exception:  # noqa: BLE001 - optional; Python's own store is used otherwise
+    pass
 
 UA = f"MarketTruths/{__version__} (open-source market dashboard)"
 
@@ -21,8 +28,33 @@ class FetchError(Exception):
     """A source could not be fetched."""
 
 
+# A site that answers HTTP 429 ("too many requests") is left alone for a while: every request to it
+# fails at once, without touching the network, until the time it asked for (5 minutes when it gave none).
+_REST: dict[str, float] = {}
+_REST_LOCK = threading.Lock()
+
+
+def _retry_after(value: str | None) -> float:
+    """Seconds to wait from a Retry-After header: whole seconds only, kept between 1 and 30 minutes."""
+    try:
+        secs = float(str(value).strip())
+    except (TypeError, ValueError):
+        secs = 300.0
+    return min(1800.0, max(60.0, secs))
+
+
+def resting(host: str) -> float:
+    """Seconds left before a site that asked for fewer requests is contacted again (0 when it is not resting)."""
+    with _REST_LOCK:
+        return max(0.0, _REST.get(host, 0.0) - time.time())
+
+
 def fetch(url: str, *, timeout: float = 25, retries: int = 2, headers: dict | None = None) -> bytes:
     """GET a URL with an honest User-Agent, gzip support and polite retries."""
+    host = urllib.parse.urlsplit(url).hostname or ""
+    left = resting(host)
+    if left > 0:
+        raise FetchError(f"HTTP 429 earlier: the site asked for fewer requests; resting it {max(1, round(left / 60))} more min")
     hdr = {"User-Agent": UA, "Accept-Encoding": "gzip"}  # FRED stalls on "gzip, deflate"
     if headers:
         hdr.update(headers)
@@ -40,6 +72,12 @@ def fetch(url: str, *, timeout: float = 25, retries: int = 2, headers: dict | No
                 return body
         except urllib.error.HTTPError as e:
             last = FetchError(f"HTTP {e.code}")
+            if e.code == 429:
+                wait = _retry_after(e.headers.get("Retry-After") if e.headers else None)
+                with _REST_LOCK:
+                    _REST[host] = time.time() + wait
+                last = FetchError(f"HTTP 429: the site asked for fewer requests; resting it {round(wait / 60)} min")
+                break
             if e.code in (400, 401, 403, 404, 410):
                 break
         except Exception as e:  # noqa: BLE001 - network errors vary by platform
@@ -141,6 +179,11 @@ class Cache:
         if entry is not None and age is not None and age < ttl_min and not force:
             health.record(source, True, 0, "cached", fetched=entry.get("fetched"), cached=True)
             return entry["data"], False
+        # After a failed attempt, wait before asking again: 5 minutes, or the freshness limit when that is shorter.
+        tried = parse_iso(entry.get("tried")) if entry is not None and "data" in entry else None
+        if tried and not force and (utcnow() - tried).total_seconds() / 60 < min(ttl_min, 5):
+            health.record(source, False, 0, f"{entry.get('error') or 'failed'} (using copy from {entry.get('fetched')})", fetched=entry.get("fetched"))
+            return entry["data"], True
         t0 = time.time()
         try:
             data = fn()
@@ -152,6 +195,10 @@ class Cache:
             ms = int((time.time() - t0) * 1000)
             if entry is not None:
                 health.record(source, False, ms, f"{e} (using copy from {entry.get('fetched')})", fetched=entry.get("fetched"))
+                try:
+                    self.save(key, {**entry, "tried": iso(utcnow()), "error": str(e)[:200]})
+                except OSError:
+                    pass
                 return entry["data"], True
             health.record(source, False, ms, str(e))
             return None, True

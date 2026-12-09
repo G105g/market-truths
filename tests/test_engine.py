@@ -8,10 +8,11 @@ import datetime as dt
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from engine import build, compute as C, events, newsproc, scoreboard, sources
-from engine.util import Cache, Health, et_offset, et_to_utc, iso
+from engine.util import Cache, Health, et_offset, et_to_utc, iso, utcnow
 
 UTC = dt.timezone.utc
 
@@ -68,6 +69,23 @@ class CacheTests(unittest.TestCase):
         self.assertEqual((data, stale), (None, True))
         rows = {r["source"]: r for r in self.health.summary()["sources"]}
         self.assertFalse(rows["src2"]["ok"])
+
+    def test_a_failed_source_is_asked_again_only_after_a_pause(self):
+        self.cache.get_or_fetch("p", 10, lambda: [1], self.health, "src")
+        calls = []
+
+        def boom():
+            calls.append(1)
+            raise OSError("HTTP 404")
+        t0 = utcnow()
+        with mock.patch("engine.util.utcnow", return_value=t0 + dt.timedelta(minutes=12)):
+            self.assertEqual(self.cache.get_or_fetch("p", 10, boom, self.health, "src"), ([1], True))
+        with mock.patch("engine.util.utcnow", return_value=t0 + dt.timedelta(minutes=14)):
+            self.assertEqual(self.cache.get_or_fetch("p", 10, boom, self.health, "src"), ([1], True))
+            self.assertEqual(len(calls), 1)  # 2 minutes after the failure: the last good copy, no new request
+        with mock.patch("engine.util.utcnow", return_value=t0 + dt.timedelta(minutes=18)):
+            self.assertEqual(self.cache.get_or_fetch("p", 10, lambda: [2], self.health, "src"), ([2], False))
+        self.assertNotIn("tried", self.cache.load("p"))  # a success clears the failure
 
     def test_many_part_source_counts_a_few_misses_as_partial(self):
         h = Health()

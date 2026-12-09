@@ -7,7 +7,7 @@ window.MT = window.MT || {};
   const MINUS = '−';
   const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-  MT.state = { latest: null, charts_macro: null, charts_markets: null, news: null, odds: null, reports: null, range: {} };
+  MT.state = { latest: null, charts_macro: null, charts_markets: null, news: null, odds: null, lens: null, yields: null, reports: null, range: {} };
   MT.embedded = window.MT_EMBED || null;
   MT.isProgram = new URLSearchParams(location.search).has('app');
 
@@ -138,8 +138,10 @@ window.MT = window.MT || {};
     return r.json();
   };
   MT.need = async function (...names) {
-    const built = MT.state.latest?.meta?.built;
-    await Promise.all(names.filter((n) => !MT.state[n]).map(async (n) => { MT.state[n] = await MT.load(n, { bust: built }); }));
+    const meta = MT.state.latest?.meta || {};
+    if (MT.needed) names.forEach((n) => MT.needed.add(n)); // which files the page on screen uses
+    // each file is asked for by its fingerprint, so an unchanged file is answered from the browser's cache
+    await Promise.all(names.filter((n) => !MT.state[n]).map(async (n) => { MT.state[n] = await MT.load(n, { bust: meta.files?.[n] || meta.built }); }));
   };
 
   /* ------------------------------------------------------------ small components shared by pages */

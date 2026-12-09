@@ -5,7 +5,7 @@ import datetime as dt
 import math
 import unittest
 
-from engine import odds
+from engine import narratives as NV, odds
 
 
 def business_days(start: dt.date, end: dt.date):
@@ -155,6 +155,48 @@ class ComputeTests(unittest.TestCase):
             self.assertAlmostEqual(c["p_up"], round((c["hist"]["p_up"] + c["match"]["p_up"]) / 2, 1))
             self.assertEqual(c["lean"], odds.lean(c["p_up"]))
             self.assertEqual(c["match"]["n"], odds.K)
+
+    def test_both_sides_count_the_same_matches(self):
+        o = self.out
+        s = o["sides"]
+        r12 = [m["r12"] for m in o["matches"]]
+        self.assertEqual(s["bear"]["n"], sum(1 for r in r12 if r is not None and r < 0))
+        self.assertEqual(s["bull"]["n"], sum(1 for r in r12 if r is not None and r > 0))
+        self.assertEqual((s["bear"]["of"], s["bull"]["of"]), (odds.K, odds.K))
+        self.assertEqual(s["bear"]["extreme"]["r12"], min(r12))
+        self.assertEqual(s["bull"]["extreme"]["r12"], max(r12))
+        self.assertEqual(len(s["bear"]["months"]), s["bear"]["n"])
+
+    def test_three_year_baseline(self):
+        a = self.out["all36"]
+        self.assertGreater(a["n"], 500)
+        self.assertAlmostEqual(a["p_up"] + a["p_down"], 100, delta=0.2)
+        self.assertEqual(self.out["lean_pts"], NV.LEAN_PTS)
+
+    def test_stories_are_counted_against_all_months(self):
+        stories = {x["key"]: x for x in self.out["narratives"]}
+        self.assertEqual(set(stories), {n[0] for n in NV.NARRATIVES})
+        near = stories["near_record"]
+        self.assertGreater(near["months"], 24)
+        self.assertEqual(set(near["h"]), {"1", "3", "6", "12", "36"})
+        self.assertEqual(near["h"]["36"]["edge"], round(near["h"]["36"]["p_up"] - self.out["all36"]["p_up"], 1))
+        twelve = {w["months"]: w["all"] for w in self.out["windows"]}[12]
+        self.assertEqual(near["h"]["12"]["edge"], round(near["h"]["12"]["p_up"] - twelve["p_up"], 1))
+        for x in stories.values():
+            if not x["months"]:
+                continue
+            self.assertIn(x["lean"], ("few", "none", "for", "against"))
+            self.assertEqual(set(x["leans"]), set(x["h"]))
+            if x["few"]:
+                self.assertEqual(x["lean"], "few")
+        # a story with no data is listed, not counted
+        self.assertEqual((stories["payrolls_fell"]["months"], stories["payrolls_fell"]["since"]), (0, None))
+        for side, want in (("bear", "against"), ("bull", "for")):
+            for item in self.out["sides"][side]["narratives"]:
+                st = stories[item["key"]]
+                self.assertTrue(st["now"]["on"])
+                self.assertTrue(item["h"])
+                self.assertTrue(all(st["leans"][str(h)] == want for h in item["h"]))
 
     def test_not_enough_history(self):
         h = synthetic_history()

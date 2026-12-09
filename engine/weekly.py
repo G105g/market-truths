@@ -355,8 +355,8 @@ def build_html(L: dict, O: dict | None, news: dict, cache: Cache | None, now: dt
 
     # economy
     cal = L.get("calendar") or []
-    done = [c for c in cal if start.isoformat() <= c["date"] <= end.isoformat()]
-    rows = [[f"{mdy(c['date'], False)}", esc(c.get("time_et") or ""), esc(c["title"])] for c in done]
+    done = [c for c in cal if start.isoformat() <= c["date"] <= end.isoformat() and c.get("importance", 0) >= 2]
+    rows = [[f"{mdy(c['date'], False)}", esc(c.get("time_et") or c.get("when_text") or ""), esc(c["title"])] for c in done]
     parts.append("<h2>Economy</h2>")
     if rows:
         parts.append("<h3>On the calendar this week</h3>" + table(["Day", "Time ET", "Event"], rows, left=3))
@@ -404,11 +404,17 @@ def build_html(L: dict, O: dict | None, news: dict, cache: Cache | None, now: dt
                      + table(["Day", "Headlines", "Negative", "Positive", "Net"], rows))
 
     # next week
-    nxt = [c for c in cal if end.isoformat() < c["date"] <= (end + dt.timedelta(days=9)).isoformat()]
+    horizon = (end + dt.timedelta(days=9)).isoformat()
+    nxt = [c for c in cal if end.isoformat() < c["date"] <= horizon and c.get("importance", 0) >= 2]
     if nxt:
-        rows = [[f"{DAYS[dt.date.fromisoformat(c['date']).weekday()][:3]} {mdy(c['date'], False)}", esc(c.get("time_et") or ""),
-                 esc(c["title"]) + (" <b>(major)</b>" if c.get("importance", 0) >= 3 else "")] for c in nxt]
+        rows = [[f"{DAYS[dt.date.fromisoformat(c['date']).weekday()][:3]} {mdy(c['date'], False)}", esc(c.get("time_et") or c.get("when_text") or ""),
+                 esc(c["title"]) + (" (estimated date)" if c.get("est") else "") + (" <b>(major)</b>" if c.get("importance", 0) >= 3 else "")]
+                for c in nxt]
         parts.append("<h2>Coming up</h2>" + table(["Day", "Time ET", "Event"], rows, left=3))
+    earn = [c for c in cal if c.get("kind") == "earnings" and end.isoformat() < c["date"] <= horizon]
+    if earn:
+        parts.append("<p><b>Earnings from the companies this report tracks:</b> " + "; ".join(
+            f"{esc(c['title'])} ({mdy(c['date'], False)}{', estimated' if c.get('est') else ''})" for c in earn) + ".</p>")
 
     # health and method
     H = L.get("health") or {}

@@ -105,13 +105,14 @@ def _spark(symbols: list[str], rng: str) -> dict:
     return out
 
 
-def load_yahoo(cache: Cache, health: Health, force: bool = False) -> tuple[dict, bool]:
+def load_yahoo(cache: Cache, health: Health, force: bool = False, live_ttl: float = 15) -> tuple[dict, bool]:
+    """Three years of daily closes (kept 12 hours) and the latest prices (kept live_ttl minutes), 20 symbols a request."""
     symbols = [s for s, _, _ in config.MARKETS]
     chunks = [symbols[i:i + 20] for i in range(0, len(symbols), 20)]
     hist, live, stale = {}, {}, False
     for i, ch in enumerate(chunks):
         h, st1 = cache.get_or_fetch(f"yahoo/hist_{i}_{len(ch)}", 12 * 60, lambda ch=ch: _spark(ch, "3y"), health, "Yahoo Finance (prices)", force)
-        lv, st2 = cache.get_or_fetch(f"yahoo/live_{i}_{len(ch)}", 15, lambda ch=ch: _spark(ch, "5d"), health, "Yahoo Finance (prices)", force)
+        lv, st2 = cache.get_or_fetch(f"yahoo/live_{i}_{len(ch)}", live_ttl, lambda ch=ch: _spark(ch, "5d"), health, "Yahoo Finance (prices)", force)
         hist.update(h or {})
         live.update(lv or {})
         stale = stale or st1 or st2
@@ -131,7 +132,39 @@ def load_yahoo(cache: Cache, health: Health, force: bool = False) -> tuple[dict,
 
 # ---------------------------------------------------------------- long history (Odds page)
 
-HISTORY_FRED = ("BAA", "AAA", "FEDFUNDS", "GS10", "TB3MS")
+HISTORY_FRED = ("BAA", "AAA", "FEDFUNDS", "GS10", "TB3MS",
+                # for the narratives and the long lens: jobs, prices, oil, layoffs and the policy rate before 1954
+                "PAYEMS", "UNRATE", "CPIAUCNS", "WTISPLC", "ICSA", "M13009USM156NNBR")
+SHILLER_URL = "https://datahub.io/core/s-and-p-500/r/data.csv"  # a public mirror of Robert Shiller's monthly data (Yale)
+
+
+def parse_shiller(txt: str) -> list[list]:
+    """[date, long-term rate, CAPE, earnings, S&P 500 monthly average price, CPI] from Shiller's monthly table."""
+    rows = []
+    for r in csv.DictReader(io.StringIO(txt)):
+        d = (r.get("Date") or "")[:10]
+        if len(d) != 10:
+            continue
+
+        def f(k, lo=0.0, hi=1e9):
+            try:
+                v = float(r.get(k) or "")
+            except ValueError:
+                return None
+            return v if lo < v < hi else None
+        rows.append([d, f("Long Interest Rate", 0, 30), f("PE10", 0, 200), f("Earnings", 0, 1e5), f("SP500", 0, 1e6),
+                     f("Consumer Price Index", 0, 1e4)])
+    return rows
+
+
+def load_shiller(cache: Cache, health: Health, force: bool = False) -> list[list]:
+    def get():
+        rows = parse_shiller(fetch_text(SHILLER_URL, timeout=40))
+        if len(rows) < 1500 or rows[0][0] > "1872-01-01":
+            raise FetchError(f"unexpected file: {len(rows)} rows")
+        return rows
+    rows, _ = cache.get_or_fetch("history/shiller", 7 * 24 * 60, get, health, "Robert Shiller data (Yale, via datahub.io)", force)
+    return rows or []
 
 
 def _chart_daily(symbol: str, period1: int) -> list[list]:
@@ -173,7 +206,9 @@ def load_history(cache: Cache, health: Health, force: bool = False) -> dict:
         if rows:
             fred[sid] = rows
         stale = stale or st
-    return {"spx": spx or [], "fred": fred, "stale": stale}
+    ixic, _ = cache.get_or_fetch("history/IXIC_daily", 24 * 60, lambda: _chart_daily("^IXIC", 0),
+                                 health, "Yahoo Finance (history since 1927)", force)
+    return {"spx": spx or [], "fred": fred, "stale": stale, "shiller": load_shiller(cache, health, force), "ixic": ixic or []}
 
 
 # ---------------------------------------------------------------- Cboe volatility indexes
@@ -480,13 +515,13 @@ def parse_feed(raw: bytes) -> list[dict]:
     return out
 
 
-def load_feeds(cache: Cache, health: Health, force: bool = False) -> list[dict]:
+def load_feeds(cache: Cache, health: Health, force: bool = False, ttl: float = 25) -> list[dict]:
     jobs = [(k, outlet, url, kind) for k, outlet, url, kind in config.FEEDS]
     jobs += [(k, None, url, "aggregator") for k, url in config.GOOGLE_NEWS]
 
     def one(job):
         key, outlet, url, kind = job
-        data, stale = cache.get_or_fetch(f"news/{key}", 25, lambda: parse_feed(fetch(url, timeout=12, retries=1)), health, "News feeds", force)
+        data, stale = cache.get_or_fetch(f"news/{key}", ttl, lambda: parse_feed(fetch(url, timeout=12, retries=1)), health, "News feeds", force)
         items = []
         for it in data or []:
             o = outlet
@@ -504,6 +539,21 @@ def load_feeds(cache: Cache, health: Health, force: bool = False) -> list[dict]:
             out += items
             status[key] = {"ok": ok, "stale": stale, "items": len(items), "outlet": outlet}
     return out, status
+
+
+# ---------------------------------------------------------------- Federal Reserve Board calendar
+
+def load_fedcal(cache: Cache, health: Health, force: bool = False) -> list[dict]:
+    """Speeches, testimony, minutes, Beige Book and statistical releases from the Board's public calendar feed."""
+    def get():
+        d = json.loads(fetch("https://www.federalreserve.gov/json/calendar.json", timeout=30).decode("utf-8-sig"))
+        cut = (utcnow() - dt.timedelta(days=45)).strftime("%Y-%m")
+        ev = [e for e in d.get("events", []) if (e.get("month") or "") >= cut]
+        if not ev:
+            raise FetchError("no events for the current month")
+        return ev
+    data, _ = cache.get_or_fetch("fed/calendar", 180, get, health, "Federal Reserve (calendar)", force)
+    return data or []
 
 
 # ---------------------------------------------------------------- SEC EDGAR filings watch (optional)

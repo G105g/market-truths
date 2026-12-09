@@ -1,11 +1,13 @@
 name: Refresh data and publish
 
 # Runs the data engine and publishes the phone app (GitHub Pages).
-# GitHub may start scheduled runs some minutes late; the app is built to tolerate up to an hour.
+# Five minutes is the shortest step GitHub allows, and it often starts scheduled runs a few minutes late
+# (most at the top of the hour, so these avoid :00). engine/pace.py mirrors these lines: keep them in step.
 on:
   schedule:
-    - cron: "7 * * * 1-5"    # every hour at :07 on weekdays (UTC)
-    - cron: "7 */3 * * 0,6"  # every 3 hours on weekends
+    - cron: "2-57/5 12-21 * * 1-5"  # every 5 minutes, 12:02-21:57 UTC on weekdays: 7 a.m.-5 p.m. ET in winter, 8 a.m.-6 p.m. in summer
+    - cron: "7 0-11,22,23 * * 1-5"  # hourly at other weekday hours
+    - cron: "7 */3 * * 0,6"         # every 3 hours at weekends
   push:
     branches: [main]
     paths: ["site/**", "engine/**", ".github/workflows/refresh.yml"]
@@ -40,12 +42,13 @@ jobs:
           restore-keys: engine-
 
       - name: Run tests
+        if: github.event_name != 'schedule'  # scheduled runs use code that was already tested when it was pushed
         run: python -m unittest discover -s tests -t .
 
       - name: Build data
         env:
           MT_SEC_CONTACT: ${{ secrets.SEC_CONTACT }}
-        run: python -m engine.build --out site/data --cache cache
+        run: python -m engine.build --out site/data --cache cache --pace cloud
 
       - name: Save engine cache
         if: always()

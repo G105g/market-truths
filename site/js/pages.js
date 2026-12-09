@@ -136,6 +136,7 @@
       { label: '200-day avg', render: (m) => m.above200 == null ? '–' : (m.above200 ? 'Above' : 'Below'), hideSm: true },
       { label: '2-yr trend', render: (m) => MT.chart.spark((m.path || []).slice(-104)), hideSm: true },
     ];
+    if (opts.earn) cols.splice(3, 0, { label: 'Next report', render: (m) => nextReport(m.sym), sort: (m) => earnFor(m.sym)?.next || null, hideSm: true });
     return MT.table(cols, rows, { sortIdx: opts.sortIdx ?? null, caption: opts.caption });
   }
 
@@ -249,22 +250,23 @@
 
   function upcoming(n = 6) {
     const now = Date.now();
-    const ev = (L().calendar || []).filter((e) => (e.utc ? Date.parse(e.utc) : MT.day(e.date).getTime() + 86400000) > now).slice(0, n);
-    return MT.card('Coming up', 'Release times are US Eastern.', h('div', { class: 'list' }, ev.map(eventRow)),
-      MT.source(MT.link('Full calendar ›', '#/calendar')));
+    const ev = (L().calendar || []).filter((e) => e.importance >= 2 && (e.utc ? Date.parse(e.utc) : MT.day(e.date).getTime() + 86400000) > now).slice(0, n);
+    return MT.card('Coming up', 'Notable and major events only. Release times are US Eastern.', h('div', { class: 'list' }, ev.map(eventRow)),
+      MT.source(MT.link('Full calendar ›', '#/calendar'), ' · ', MT.link('Earnings ›', '#/earnings')));
   }
 
   function eventRow(e) {
     const todayEt = fmt.etDate();
     const days = Math.round((MT.day(e.date) - MT.day(todayEt)) / 86400000);
     const past = e.utc ? Date.parse(e.utc) < Date.now() : days < 0;
-    const cd = past ? 'Released' : e.utc ? fmt.until(e.utc) : days === 0 ? 'Today' : days === 1 ? 'Tomorrow' : `in ${days} days`;
+    const cd = past ? (e.kind === 'earnings' ? 'Passed' : 'Released') : e.utc ? fmt.until(e.utc) : days === 0 ? 'Today' : days === 1 ? 'Tomorrow' : `in ${days} days`;
     const local = e.utc && fmt.local(e.utc) !== fmt.et(e.utc).replace(' ET', '') ? `${fmt.local(e.utc)} your time` : null;
     const imp = ['', 'Minor', 'Notable', 'Major'][e.importance] + ' event';
     return h('div', { class: 'ev' + (past ? ' past' : '') },
-      h('div', { class: 'when' }, `${fmt.wd(e.date)} ${fmt.md(e.date)}`, h('small', null, e.time_et ? fmt.et(e.utc) : 'All day')),
-      h('div', { class: 'what' }, e.title, h('span', { class: 'imp', 'data-i': e.importance, title: imp, role: 'img', 'aria-label': imp }, h('i'), h('i'), h('i')),
-        h('small', null, [e.source, local].filter(Boolean).join(' · '), e.url ? [' · ', MT.link('details', e.url)] : null)),
+      h('div', { class: 'when' }, `${fmt.wd(e.date)} ${fmt.md(e.date)}`, h('small', null, e.time_et && e.utc ? fmt.et(e.utc) : (e.when_text || 'All day'))),
+      h('div', { class: 'what' }, e.title, e.est ? h('span', { class: 'badge est', title: e.note || 'Estimated date' }, 'Est.') : null,
+        h('span', { class: 'imp', 'data-i': e.importance, title: imp, role: 'img', 'aria-label': imp }, h('i'), h('i'), h('i')),
+        h('small', null, [e.source, local, e.est ? e.note : null].filter(Boolean).join(' · '), e.url ? [' · ', MT.link('details', e.url)] : null)),
       h('div', { class: 'cd' }, cd));
   }
 
@@ -308,10 +310,13 @@
 
   /* ------------------------------------------------------------ Odds from history (counts, not a model) */
   const pc0 = (v) => v == null ? 'n/a' : fmt.n(v, 0) + '%';
-  const WIN = { 1: '1 month', 3: '3 months', 6: '6 months', 12: '12 months' };
+  const WIN = { 1: '1 month', 3: '3 months', 6: '6 months', 12: '12 months', 36: '3 years' };
+  const WIN_SHORT = { 1: '1 mo', 3: '3 mo', 6: '6 mo', 12: '12 mo', 36: '3 yr' };
   const LEAN_TXT = { up: 'Leans up', down: 'Leans down', even: 'Toss-up' };
   const LEAN_ICON = { up: '▲', down: '▼', even: '◆' };
   const oddsOk = (o) => o && o.windows && o.radar && o.available !== false;
+  const downOf = (x) => !x ? null : x.p_down != null ? x.p_down : x.p_up != null ? 100 - x.p_up : null;
+  const pts = (v) => v == null ? 'n/a' : `${v > 0 ? '+' : v < 0 ? '−' : '±'}${fmt.n(Math.abs(v), 0)} pts`;
 
   /** Two bars on a 0-100% scale: after the matches (blue) and in all months since 1928 (gray). */
   function compareBars(mv, av, what) {
@@ -323,16 +328,120 @@
   const oddsTile = (label, mv, av, sub) => h('div', { class: 'tile otile' }, h('div', { class: 'lab' }, label), h('div', { class: 'val' }, pc0(mv)),
     compareBars(mv, av, label), sub ? h('div', { class: 'sub' }, sub) : null);
 
+  /**
+   * Both sides of the coin in one bar: red is the share of cases that ended lower, blue the share that ended higher.
+   * The solid line marks a coin flip (50/50); the dotted line marks where all months since 1928 split.
+   */
+  function splitRow(label, m, a) {
+    const up = m.p_up ?? 0, dn = downOf(m) ?? 0, tot = up + dn || 1;
+    const wDn = dn / tot * 100;
+    const aUp = a ? a.p_up ?? 0 : null, aDn = a ? downOf(a) ?? 0 : null;
+    const aCut = a ? aDn / ((aUp + aDn) || 1) * 100 : null;
+    return h('div', { class: 'srow', role: 'img',
+      'aria-label': `${label}: lower after ${pc0(dn)} and higher after ${pc0(up)} of ${m.n} past cases` + (a ? `; all months since 1928: ${pc0(aDn)} lower, ${pc0(aUp)} higher` : '') },
+    h('div', { class: 'h' }, label),
+    h('div', { class: 'vals' },
+      h('span', null, h('span', { class: 'ic dn', 'aria-hidden': 'true' }, '▼'), ' ', h('strong', null, pc0(dn)), ' lower'),
+      h('span', null, h('strong', null, pc0(up)), ' higher ', h('span', { class: 'ic up', 'aria-hidden': 'true' }, '▲'))),
+    h('div', { class: 'strack', 'aria-hidden': 'true' },
+      h('div', { class: 'sbar' }, h('b', { class: 'dn', style: { width: wDn + '%' } }), h('b', { class: 'up', style: { width: (100 - wDn) + '%' } })),
+      h('i', { class: 'mid' }),
+      aCut != null ? h('i', { class: 'all', style: { left: `calc(${aCut}% - 1px)` } }) : null),
+    a ? h('div', { class: 'avals' }, `All months since 1928: ${pc0(aDn)} lower, ${pc0(aUp)} higher`) : null);
+  }
+  function splitKey() {
+    return h('div', { class: 'skey', 'aria-hidden': 'true' },
+      h('span', null, h('i', { class: 'sw dn' }), 'Ended lower'), h('span', null, h('i', { class: 'sw up' }), 'Ended higher'),
+      h('span', null, h('i', { class: 'ln' }), '50/50, a coin flip'), h('span', null, h('i', { class: 'dl' }), 'Where all months since 1928 split'));
+  }
+  const splits = (o) => h('div', { class: 'splits' }, o.windows.map((w) => splitRow(`Next ${WIN[w.months]}`, w.match, w.all)));
+
+  /* the stories in the news, each tested against every month since 1928 */
+  const NARR_LEAN = { for: ['▲', 'Leans up'], against: ['▼', 'Leans down'], none: ['◆', 'No clear lean'], few: ['', 'Too few cases'] };
+  const leanEl = (l) => h('span', { class: 'lean', 'data-l': l || 'none' },
+    (NARR_LEAN[l] || NARR_LEAN.none)[0] ? h('span', { class: 'ic', 'aria-hidden': 'true' }, (NARR_LEAN[l] || NARR_LEAN.none)[0]) : null, (NARR_LEAN[l] || NARR_LEAN.none)[1]);
+  const narrBy = (o) => Object.fromEntries((o.narratives || []).map((n) => [n.key, n]));
+  /** The horizon (of those listed) where a story's edge over all months is largest. */
+  function strongest(n, hs) {
+    return hs.map(String).reduce((b, k) => Math.abs(n.h[k]?.edge ?? 0) > Math.abs(n.h[b]?.edge ?? 0) ? k : b, String(hs[0]));
+  }
+  function storyLine(n, hs) {
+    const k = strongest(n, hs), x = n.h[k];
+    const allUp = x.p_up - x.edge;
+    return h('li', null, h('strong', null, n.title), n.now?.text ? h('span', { class: 'muted' }, ` (now: ${n.now.text})`) : null, '. ',
+      `In past months like this the S&P 500 was higher ${WIN[k]} later ${pc0(x.p_up)} of the time and lower ${pc0(x.p_down)}, against ${pc0(allUp)} higher for all months (${pts(x.edge)}).`);
+  }
+
+  /** Stocks as a share of GDP: the latest reading, what followed past peaks, and how a record reading has done as a signal. */
+  function eqgdpFacts() {
+    const E = MT.state.lens?.eqgdp, n = MT.state.odds ? narrBy(MT.state.odds).eqgdp_record : null;
+    if (!E || !E.peaks || !E.peaks.length) return null;
+    const drops = E.peaks.map((p) => p.spx_drop).sort((a, b) => a - b);
+    const recent = E.peaks.filter((p) => p.ratio_drop <= -30).slice(-3).map((p) => `${p.label.slice(-4)}: ${fmt.spct(p.spx_drop, 0)}`);
+    const x12 = n?.h?.['12'];
+    return {
+      E, n, x12, lo: drops[0], hi: drops[drops.length - 1],
+      bear: `Stocks are worth ${fmt.n(E.now, 0)}% of GDP (${E.now_label})${E.is_record ? ', the highest on record' : `; the record is ${fmt.n(E.record, 0)}%`}. ` +
+        `After the ${E.peaks.length} past peaks in this ratio, the S&P 500 fell a median ${fmt.spct(E.median_drop, 0)} within three years (${recent.join('; ')}).`,
+      bull: x12 ? `A record share of GDP has not timed the top on its own: after past months at or near a record, the S&P 500 was higher 12 months later ${pc0(x12.p_up)} of the time, against ${pc0(x12.p_up - x12.edge)} for all months, because records often came years before the final peak (1996–1999, 2020–2021).` : null,
+    };
+  }
+
+  function sideCard(o, which, full) {
+    const s = (o.sides || {})[which];
+    if (!s) return null;
+    const bear = which === 'bear';
+    const by = narrBy(o);
+    const stories = (s.narratives || []).filter((x) => by[x.key]);
+    const eg = eqgdpFacts();
+    const head = h('div', null,
+      h('div', { class: 'big' }, `${s.n} of ${s.of}`),
+      h('div', { class: 'small muted' }, `matches ended ${bear ? 'lower' : 'higher'} 12 months later`));
+    const facts = h('ul', null,
+      h('li', null, `Median 12-month change among them: ${fmt.spct(s.median12, 1)}; typical ${bear ? 'deepest dip' : 'best gain'} along the way ${fmt.spct(bear ? s.dip_median : s.rally_median, 1)}.`),
+      s.extreme ? h('li', null, `${bear ? 'Worst' : 'Best'}: ${s.extreme.label}, ${fmt.spct(s.extreme.r12, 1)} over the next 12 months.`) : null,
+      full ? h('li', { class: 'small muted' }, `The months: ${s.months.join(', ')}.`) : null);
+    const storyList = stories.length
+      ? h('div', null, h('h3', null, `Stories true today that leaned ${bear ? 'down' : 'up'}`),
+        h('ul', null, stories.map((x) => full ? storyLine(by[x.key], x.h) : h('li', null, by[x.key].title, h('span', { class: 'muted' }, ` (${x.h.map((k) => WIN_SHORT[k]).join(', ')})`)))))
+      : h('p', { class: 'small muted' }, `No story true today leaned ${bear ? 'down' : 'up'} by 5 points or more.`);
+    const extra = eg && (bear ? eg.bear : eg.bull) ? h('p', { class: 'small', style: { marginTop: '12px' } }, h('strong', null, 'Stocks against the size of the economy. '), bear ? eg.bear : eg.bull) : null;
+    return h('section', { class: `card side ${which}` },
+      h('header', null, h('h2', null, h('span', { class: 'ic', 'aria-hidden': 'true' }, bear ? '▼' : '▲'), bear ? 'The bear case' : 'The bull case')),
+      head, facts, storyList, extra);
+  }
+
+  function narrTable(list) {
+    const hs = ['1', '3', '12', '36'];
+    const cell = (n, k) => {
+      const x = n.h[k];
+      if (!x || !x.n) return h('span', { class: 'muted' }, 'n/a');
+      return h('div', null, h('span', { class: 'nowrap' }, h('span', { class: 'ic up', 'aria-hidden': 'true' }, '▲'), ` ${pc0(x.p_up)} `,
+        h('span', { class: 'ic dn', 'aria-hidden': 'true' }, '▼'), ` ${pc0(x.p_down)}`),
+      h('small', { class: 'muted', style: { display: 'block' } }, `${pts(x.edge)} vs all`));
+    };
+    return MT.table([
+      { label: 'Story', cls: 'l wrap', render: (n) => h('div', { class: 'ntitle' }, n.title, h('small', null, n.rule),
+        n.episodes?.length ? h('details', null, h('summary', { class: 'small' }, `When it was true (${n.n_episodes} stretch${n.n_episodes === 1 ? '' : 'es'})`),
+          h('p', { class: 'small muted' }, n.episodes.join('; ') + (n.n_episodes > n.episodes.length ? '; …' : '') + '.')) : null) },
+      { label: 'Today', cls: 'l wrap', render: (n) => h('div', null, h('span', { class: 'onoff' + (n.now?.on ? ' on' : '') }, n.now?.on ? 'True now' : n.now ? 'Not now' : 'No reading'),
+        n.now?.text ? h('small', { class: 'muted', style: { display: 'block' } }, n.now.text) : null), sort: (n) => n.now?.on ? 1 : 0 },
+      ...hs.map((k) => ({ label: `${WIN_SHORT[k]} later`, render: (n) => cell(n, k), sort: (n) => n.h[k]?.edge, hideSm: k === '3' || k === '36' })),
+      { label: 'Lean (12 mo)', render: (n) => leanEl(n.lean), sort: (n) => n.h['12']?.edge },
+      { label: 'Cases', render: (n) => h('div', null, `${n.months.toLocaleString()} months`, h('small', { class: 'muted', style: { display: 'block' } }, `since ${n.since.slice(0, 4)}`)), sort: (n) => n.months, hideSm: true },
+    ], list, { caption: 'Stories tested against history', cls: 'narr' });
+  }
+
   function radarCellText(c) {
-    return c.lean === 'down' ? `${fmt.n(100 - c.p_up, 0)}% down` : `${fmt.n(c.p_up, 0)}% up`;
+    return c.lean === 'down' ? `${fmt.n(downOf(c), 0)}% down` : `${fmt.n(c.p_up, 0)}% up`;
   }
   function radarDetail(c, i) {
     const hs = c.hist || {}, ms = c.match || {};
     return h('div', null,
-      h('strong', null, `${c.label}${i === 0 ? ', rest of the month' : ''}: ${LEAN_TXT[c.lean].toLowerCase()}, ${pc0(c.p_up)} odds of ending higher`),
+      h('strong', null, `${c.label}${i === 0 ? ', rest of the month' : ''}: ${LEAN_TXT[c.lean].toLowerCase()}, ${pc0(c.p_up)} odds of ending higher and ${pc0(downOf(c))} of ending lower`),
       h('ul', { class: 'small' },
-        h('li', null, `Since 1928: higher in ${hs.up} of ${hs.n} years (${pc0(hs.p_up)}); average ${fmt.spct(hs.avg, 1)}, median ${fmt.spct(hs.median, 1)}.`),
-        h('li', null, `In the year after each of the ${ms.n} matches: higher ${ms.up} times (${pc0(ms.p_up)}); average ${fmt.spct(ms.avg, 1)}.`),
+        h('li', null, `Since 1928: higher in ${hs.up} of ${hs.n} years (${pc0(hs.p_up)}), lower in ${hs.down ?? hs.n - hs.up}; average ${fmt.spct(hs.avg, 1)}, median ${fmt.spct(hs.median, 1)}.`),
+        h('li', null, `In the year after each of the ${ms.n} matches: higher ${ms.up} times, lower ${ms.down ?? ms.n - ms.up} (${pc0(ms.p_up)} higher); average ${fmt.spct(ms.avg, 1)}.`),
         h('li', null, `Odds of a 5% dip at some point in the month: ${pc0(c.p_dip5)}.`),
         i === 0 && c.mtd != null ? h('li', null, `So far this month: ${fmt.spct(c.mtd, 1)} since the ${fmt.mdy(c.mtd_from)} close.`) : null));
   }
@@ -343,11 +452,11 @@
       const t = Math.min(1, Math.abs((c.p_up ?? 50) - 50) / 20);
       const el = h(opts.mini ? 'a' : 'button', {
         class: 'rcell', 'data-lean': c.lean, style: { '--t': t.toFixed(2) }, type: opts.mini ? null : 'button', href: opts.mini ? '#/odds' : null,
-        'aria-label': `${c.label}${i === 0 ? ', rest of the month' : ''}: ${LEAN_TXT[c.lean]}, ${pc0(c.p_up)} odds of ending higher`,
+        'aria-label': `${c.label}${i === 0 ? ', rest of the month' : ''}: ${LEAN_TXT[c.lean]}, ${pc0(c.p_up)} odds of ending higher, ${pc0(downOf(c))} lower`,
       },
-        h('span', { class: 'm' }, c.short), h('span', { class: 'y' }, i === 0 ? 'rest of month' : c.month.slice(0, 4)),
-        h('span', { class: 'p' }, h('span', { class: 'ic', 'aria-hidden': 'true' }, LEAN_ICON[c.lean]), radarCellText(c)),
-        opts.mini ? null : h('span', { class: 'l' }, LEAN_TXT[c.lean]));
+      h('span', { class: 'm' }, c.short), h('span', { class: 'y' }, i === 0 ? 'rest of month' : c.month.slice(0, 4)),
+      h('span', { class: 'p' }, h('span', { class: 'ic', 'aria-hidden': 'true' }, LEAN_ICON[c.lean]), radarCellText(c)),
+      opts.mini ? null : h('span', { class: 'l' }, c.lean === 'down' ? `${pc0(c.p_up)} up` : `${pc0(downOf(c))} down`));
       if (!opts.mini) {
         el.setAttribute('aria-pressed', 'false');
         el.addEventListener('click', () => {
@@ -363,20 +472,25 @@
 
   function oddsCard() {
     const o = MT.state.odds;
-    if (!oddsOk(o)) return null;
-    const w6 = o.windows.find((w) => w.months === 6), w12 = o.windows.find((w) => w.months === 12);
-    if (!w6 || !w12) return null;
-    const stat = (label, mv, av) => h('div', { class: 'ostat' }, h('div', { class: 'lab' }, label), h('div', { class: 'val' }, pc0(mv)), compareBars(mv, av, label));
-    return MT.card('Odds from history',
+    if (!oddsOk(o) || !o.windows.length) return null;
+    const by = narrBy(o);
+    const mini = (which) => {
+      const s = (o.sides || {})[which];
+      if (!s) return null;
+      const bear = which === 'bear';
+      const names = (s.narratives || []).map((x) => by[x.key]?.title).filter(Boolean);
+      return h('div', { class: `side mini ${which}` },
+        h('div', { class: 'st' }, h('span', { class: 'ic', 'aria-hidden': 'true' }, bear ? '▼ ' : '▲ '), bear ? 'Bear case' : 'Bull case'),
+        h('p', { class: 'small' }, `${s.n} of ${s.of} matches were ${bear ? 'lower' : 'higher'} 12 months later (median ${fmt.spct(s.median12, 1)}; ${bear ? 'worst' : 'best'} ${s.extreme ? `${s.extreme.label}, ${fmt.spct(s.extreme.r12, 0)}` : 'n/a'}). `,
+          names.length ? `Stories true today that leaned ${bear ? 'down' : 'up'}: ${names.slice(0, 3).join('; ')}${names.length > 3 ? ` and ${names.length - 3} more` : ''}.` : ''));
+    };
+    return MT.card('Odds from history: higher or lower',
       `What the S&P 500 did next after the ${o.k} past months most like today, next to all months since 1928. Counts of past cases, not a forecast.`,
-      h('div', { class: 'ostats' },
-        stat('Higher 6 months later', w6.match.p_up, w6.all.p_up),
-        stat('Another 10% drop within 6 months', w6.match.p_drop10, w6.all.p_drop10),
-        stat('New record within 12 months', w12.match.p_high, w12.all.p_high),
-        stat('Bear market within 12 months', w12.match.p_bear, w12.all.p_bear)),
-      h('h3', { class: 'radar-title' }, 'Month radar: odds each month ends higher'),
+      splits(o), splitKey(),
+      h('div', { class: 'sides', style: { marginTop: '14px' } }, mini('bear'), mini('bull')),
+      h('h3', { class: 'radar-title' }, 'Month radar: odds each month ends higher or lower'),
       radarGrid(o.radar, { mini: true }),
-      MT.source(MT.link('Odds, month radar and the 30 matches ›', '#/odds')));
+      MT.source(MT.link('Both cases, the stories tested since 1928, and the 30 matches ›', '#/odds')));
   }
 
   function measureText(r) {
@@ -387,8 +501,9 @@
 
   P.odds = async function (root) {
     try { await MT.need('odds'); } catch (e) { /* shown below as unavailable */ }
+    try { await MT.need('lens'); } catch (e) { /* the stocks-to-GDP notes are left out without it */ }
     const o = MT.state.odds;
-    root.append(pageHead('Odds from history', 'What the S&P 500 did next when the market looked like it does today, counted from past data by fixed rules. History, not a forecast, and not investment advice.'));
+    root.append(pageHead('Odds from history', 'Both sides of the coin: how often the S&P 500 ended higher or lower after past months like today, and what the stories in the news were followed by in the past. Counts of what happened, not a forecast, and not investment advice.'));
     if (!oddsOk(o)) {
       root.append(MT.card('Not available yet', null, h('p', null, 'The long price history has not loaded yet. It appears after the next successful update.')), footNote());
       return;
@@ -401,16 +516,32 @@
         type: 'button', 'aria-pressed': String(x.months === w.months),
         onclick: () => { MT.state.range.odds = x.months; MT.app.rerender(); },
       }, WIN[x.months]))));
-    const lede = `Over the next ${WIN[w.months]}, the S&P 500 ended higher after ${pc0(m.p_up)} of the ${m.n} closest matches, against ${pc0(a.p_up)} of all months since 1928. ` +
-      `It fell another 10% or more at some point after ${pc0(m.p_drop10)} of them (${pc0(a.p_drop10)} for all months) and rallied 10% or more after ${pc0(m.p_rally10)} (${pc0(a.p_rally10)}).`;
+    const lede = `Over the next ${WIN[w.months]}, the S&P 500 ended lower after ${pc0(downOf(m))} of the ${m.n} closest matches and higher after ${pc0(m.p_up)}; across all months since 1928 it ended lower ${pc0(downOf(a))} of the time and higher ${pc0(a.p_up)}. ` +
+      `Along the way it fell another 10% or more after ${pc0(m.p_drop10)} of the matches (${pc0(a.p_drop10)} for all months) and rallied 10% or more after ${pc0(m.p_rally10)} (${pc0(a.p_rally10)}).`;
     const fan = o.fan;
     const toRecord = (o.record / o.price - 1) * 100;
+    const stories = (o.narratives || []).slice();
+    const on = stories.filter((n) => n.now?.on), off = stories.filter((n) => !n.now?.on);
+    // stories with enough cases first, strongest 12-month gap first; thin samples last
+    const order = (n) => (n.few ? 1000 : 0) - Math.abs(n.h['12']?.edge ?? 0);
+    on.sort((x, y) => order(x) - order(y));
+    off.sort((x, y) => order(x) - order(y));
+    const offDet = h('details', { class: 'data' }, h('summary', null, `${off.length} stories that are not true today`), narrTable(off));
 
     root.append(
       h('p', { class: 'lede' }, lede),
+      MT.card('Higher or lower', `What the S&P 500 did after the ${o.k} past month-ends most like today, by how far ahead you look.`, splits(o), splitKey(),
+        h('p', { class: 'small muted', style: { marginTop: '10px' } }, `With ${m.n} cases, a split can differ from the all-months line by about 15 points through chance alone.`)),
+      h('div', { class: 'sides', style: { marginTop: '14px' } }, sideCard(o, 'bear', true), sideCard(o, 'bull', true)),
+      h('div', { style: { marginTop: '14px' } }, MT.card('Stories in the news, tested since 1928',
+        `Each story is a fixed rule checked at every month-end since 1928 (or since its data begin). For the months it was true: how often the S&P 500 was higher (▲) or lower (▼) later, and the gap against all months. A gap of ${fmt.n(o.lean_pts ?? 5, 0)} points or more at 12 months counts as a lean.`,
+        on.length ? narrTable(on) : h('p', { class: 'small' }, 'None of the stories is true today.'), off.length ? offDet : null,
+        o.all36 ? h('p', { class: 'small muted', style: { marginTop: '8px' } }, `For reference, all months: higher 3 years later ${pc0(o.all36.p_up)} of the time, lower ${pc0(o.all36.p_down)}; median change ${fmt.spct(o.all36.median, 0)}.`) : null)),
+      h('h2', { class: 'section-title' }, 'The closest matches, looking ahead'),
       seg,
       h('div', { class: 'tiles odds-tiles' },
-        oddsTile(`Higher ${WIN[w.months]} from now`, m.p_up, a.p_up, `Median ${fmt.spct(m.median, 1)}; middle half ${fmt.spct(m.q25, 0)} to ${fmt.spct(m.q75, 0)}`),
+        oddsTile(`Higher ${WIN[w.months]} from now`, m.p_up, a.p_up, `Median change ${fmt.spct(m.median, 1)}`),
+        oddsTile(`Lower ${WIN[w.months]} from now`, downOf(m), downOf(a), `Middle half of outcomes ${fmt.spct(m.q25, 0)} to ${fmt.spct(m.q75, 0)}`),
         oddsTile('Another 10% drop along the way', m.p_drop10, a.p_drop10, `Typical deepest dip ${fmt.spct(m.dip_median, 1)}; the worst tenth ${fmt.spct(m.dip_q10, 0)} or lower`),
         oddsTile('A 10% rally along the way', m.p_rally10, a.p_rally10, `Typical best gain ${fmt.spct(m.rally_median, 1)}`),
         oddsTile('A new record high', m.p_high, a.p_high, `Record ${fmt.n(o.record, 0)} on ${fmt.mdy(o.record_day)}, ${fmt.spct(toRecord, 1)} from here`),
@@ -429,17 +560,18 @@
             { label: 'Rank since 1955', render: (r) => MT.pctBar(r.pct), sort: (r) => r.pct },
           ], o.now, { caption: 'Today’s measures' }))),
       h('div', { style: { marginTop: '14px' } }, MT.card('Month radar: the next 12 months',
-        'The odds each month ends higher than it starts: half its record since 1928, half what that month did in the year after the matches. Blue leans up, red leans down, gray is a toss-up.',
+        'The odds each month ends higher or lower than it starts: half its record since 1928, half what that month did in the year after the matches. Blue leans up, red leans down, gray is a toss-up.',
         radarGrid(o.radar),
         (() => {
           const det = h('details', { class: 'data' }, h('summary', null, 'Show the numbers'));
           det.append(MT.table([
             { label: 'Month', render: (c) => h('div', { class: 'name' }, c.label, h('small', null, c.rest_from ? 'rest of the month' : '')) },
             { label: 'Odds higher', render: (c) => h('strong', null, pc0(c.p_up)), sort: (c) => c.p_up },
-            { label: 'Since 1928', render: (c) => `${pc0(c.hist?.p_up)} of ${c.hist?.n}`, sort: (c) => c.hist?.p_up },
-            { label: 'After matches', render: (c) => `${pc0(c.match?.p_up)} of ${c.match?.n}`, sort: (c) => c.match?.p_up },
-            { label: 'Average move since 1928', render: (c) => fmt.spct(c.hist?.avg, 1), sort: (c) => c.hist?.avg },
-            { label: '5% dip odds', render: (c) => pc0(c.p_dip5), sort: (c) => c.p_dip5 },
+            { label: 'Odds lower', render: (c) => h('strong', null, pc0(downOf(c))), sort: (c) => downOf(c) },
+            { label: 'Since 1928', render: (c) => `${pc0(c.hist?.p_up)} of ${c.hist?.n} higher`, sort: (c) => c.hist?.p_up },
+            { label: 'After matches', render: (c) => `${pc0(c.match?.p_up)} of ${c.match?.n} higher`, sort: (c) => c.match?.p_up },
+            { label: 'Average move since 1928', render: (c) => fmt.spct(c.hist?.avg, 1), sort: (c) => c.hist?.avg, hideSm: true },
+            { label: '5% dip odds', render: (c) => pc0(c.p_dip5), sort: (c) => c.p_dip5, hideSm: true },
             { label: 'Lean', render: (c) => LEAN_TXT[c.lean] },
           ], o.radar, { caption: 'Month radar numbers' }));
           return det;
@@ -452,6 +584,8 @@
           { label: '12-mo change', render: (x) => fmt.spct(x.measures.mom12, 0), sort: (x) => x.measures.mom12, hideSm: true },
           { label: 'Fed, 6 mo', render: (x) => fmt.sunit(x.measures.fed6, 'pt', 2), sort: (x) => x.measures.fed6, hideSm: true },
           { label: '10y − 3m', render: (x) => fmt.sunit(x.measures.curve, 'pt', 2), sort: (x) => x.measures.curve, hideSm: true },
+          { label: '1 mo later', render: (x) => MT.delta(x.r1, 1), sort: (x) => x.r1, hideSm: true },
+          { label: '3 mo later', render: (x) => MT.delta(x.r3, 1), sort: (x) => x.r3, hideSm: true },
           { label: '6 mo later', render: (x) => MT.delta(x.r6, 1), sort: (x) => x.r6 },
           { label: '12 mo later', render: (x) => MT.delta(x.r12, 1), sort: (x) => x.r12 },
           { label: 'Deepest dip in 12 mo', render: (x) => fmt.spct(x.dip12, 1), sort: (x) => x.dip12 },
@@ -459,11 +593,14 @@
         ], o.matches.map((x, i) => ({ ...x, rank: i + 1 })), { caption: 'Closest past matches' }))),
       h('div', { style: { marginTop: '14px' } }, MT.card('How this is counted', null, h('ul', { class: 'method' },
         h('li', null, `Every month-end from ${fmt.my(o.pool.from + '-01')} to ${fmt.my(o.pool.to + '-01')} (${o.pool.months.toLocaleString()} in all) is described by the seven measures in “Today’s setup”. Each measure is put in standard units, and the ${o.k} month-ends closest to today, with every measure weighted equally, are the matches. Matches are at least ${o.sep_months} months apart, so one episode cannot fill the list.`),
-        h('li', null, `“Since 1928” counts the same outcomes after every month-end since ${fmt.mdy(o.first_day)}.`),
+        h('li', null, `“Since 1928” and “all months” count the same outcomes after every month-end since ${fmt.mdy(o.first_day)}. Higher and lower are measured from one month-end close to the close the given number of months later; the two can add up to a little under 100% when the index ended exactly flat.`),
+        h('li', null, 'Bear and bull cases split the matches by whether the S&P 500 was lower or higher 12 months later. The stories listed under each are the ones true today that, in the past, leaned that way by 5 points or more at one of the horizons shown.'),
+        h('li', null, `Stories: each is a fixed rule, shown under its title, using data as it stood at each month-end (monthly figures count from the month after they cover; quarterly ones from about ten weeks after the quarter). A story with fewer than 5 separate stretches or 24 twelve-month cases is marked “too few cases”. Months next to each other overlap, so the cases are less independent than the counts suggest.`),
+        h('li', null, 'Stocks against GDP: past peaks in the ratio are picked with hindsight (the highest quarter within two years either side, followed by a fall of 20% or more in the ratio), so they show what followed a peak, not how to spot one at the time. The 150-year lens page lists them.'),
         h('li', null, '“Along the way” means at any daily close inside the window, measured from the starting close. A bear market means a close 20% or more below the record high of the time.'),
         h('li', null, 'Month radar: each month’s odds are an even blend of how often that calendar month rose since 1928 and how often it rose in the year after each match. The current month counts only what is left of it, from today’s date to its last close. 55% or more leans up, 45% or less leans down, and anything between is a toss-up.'),
-        h('li', null, `Data: S&P 500 daily closes from Yahoo Finance since ${fmt.mdy(o.first_day)}; the fed funds rate, 10-year and 3-month Treasury yields and Moody’s Baa and Aaa corporate bond yields from FRED, monthly. Today’s Fed and yield-curve readings use the daily target range and the daily 10-year minus 3-month spread.`),
-        h('li', null, 'Limits: 30 cases is a small sample. Valuation is not one of the measures, and no past month had stocks as large relative to the economy as today. History rhymes; it does not repeat.'),
+        h('li', null, `Data: S&P 500 daily closes from Yahoo Finance since ${fmt.mdy(o.first_day)}; the fed funds rate, Treasury yields, Moody’s Baa and Aaa corporate bond yields, payrolls, unemployment, consumer prices, oil, jobless claims and the Fed’s Z.1 equity values from FRED; valuation (CAPE), earnings and the long-term rate from Robert Shiller’s data (Yale); the Nasdaq Composite from Yahoo Finance.`),
+        h('li', null, 'Limits: valuation is not one of the seven matching measures; it enters through the stories (CAPE above 30, stocks at a record share of GDP, the Fed hiking with high valuations) and on the 150-year lens page. Thirty matches is a small sample. History rhymes; it does not repeat.'),
         h('li', null, 'No AI and no fitted model: these are counts of what happened. Not investment advice.')))),
       footNote());
   };
@@ -491,7 +628,7 @@
           seriesLine([{ id: 'DFEDTARU', name: 'Fed funds target, upper', short: 'Fed' }, { id: 'DGS2', name: '2-year', short: '2y' },
             { id: 'DGS10', name: '10-year', short: '10y' }, { id: 'DGS30', name: '30-year', short: '30y' }],
           { years: yrs, fmt: (v) => fmt.pct(v, 2), axisFmt: (v, dp) => fmt.n(v, dp) + '%', label: 'Fed funds target and Treasury yields' }),
-          fredFoot('DFEDTARU', 'DGS2', 'DGS10', 'DGS30')),
+          h('div', null, fredFoot('DFEDTARU', 'DGS2', 'DGS10', 'DGS30'), MT.source(MT.link('Each yield on its own, with candles back to 1871 ›', '#/yields')))),
         curveCard(),
         chartCard('Yield-curve spreads', 'Percentage points. Below zero means the curve is inverted, which has preceded past recessions.',
           seriesLine([{ id: 'T10Y2Y', name: '10-year minus 2-year', short: '10y−2y' }, { id: 'T10Y3M', name: '10-year minus 3-month', short: '10y−3m' }],
@@ -528,6 +665,230 @@
       MT.chart.line({ series, cats, fmt: (v) => fmt.pct(v, 2), axisFmt: (v, dp) => fmt.n(v, dp) + '%', label: 'Treasury yield curve by maturity' }),
       MT.source('Source: ', MT.link('US Treasury daily par yield curve', 'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView?type=daily_treasury_yield_curve'), '.'));
   }
+
+  /* ------------------------------------------------------------ Treasury yields */
+  // Fixed color and line style per yield, so a yield looks the same whichever others are shown with it (at most four at once).
+  const YSTYLE = { '3M': [1, false], '2Y': [2, false], '5Y': [4, true], '10Y': [3, false], '20Y': [1, true], '30Y': [4, false] };
+  const YNAME = { '3M': '3-month', '2Y': '2-year', '5Y': '5-year', '10Y': '10-year', '20Y': '20-year', '30Y': '30-year' };
+  const YEAR_MS = 365.25 * 86400000;
+  const YRANGES = [['1D', 'd1'], ['5D', 'd5'], ['1M', 1 / 12], ['6M', 0.5], ['YTD', 'ytd'], ['1Y', 1], ['5Y', 5], ['10Y', 10], ['20Y', 20], ['50Y', 50], ['100Y', 100], ['All', 'all']];
+  const YMAX = 4;
+  const bpTxt = (v, dp = 1) => v == null || !isFinite(v) ? 'n/a' : `${v > 0 ? '+' : v < 0 ? '−' : '±'}${fmt.n(Math.abs(v), dp)} bp`;
+  const hasIntraday = (t) => !!(t && t.i5 && t.i5.c && t.i5.c.length);
+
+  function yWindow(r, ext, q) {
+    const [start, end] = ext;
+    if (r === 'all') return [start, end];
+    if (r === 'ytd') return [Date.UTC(new Date(end - 86400000).getUTCFullYear(), 0, 1), end];
+    if (r === 'd1') return [q && q.session ? Date.parse(q.session + 'T04:00:00Z') : end - 86400000, end];
+    if (r === 'd5') return [end - 7 * 86400000, end];
+    return [end - r * YEAR_MS, end];
+  }
+  function yRangeOk(r, ext, intraday) {
+    if (r === 'd1' || r === 'd5') return intraday;
+    if (typeof r !== 'number') return true;
+    return ext[1] - ext[0] >= r * YEAR_MS * 0.8;
+  }
+  const yearOf = (d) => d === '9999-12-31' ? 'today' : d.slice(0, 4);
+
+  P.yields = async function (root) {
+    try { await MT.need('yields'); } catch (e) { /* shown below as unavailable */ }
+    const Y = MT.state.yields;
+    root.append(pageHead('Treasury yields', 'Each Treasury yield on its own as candlesticks, from today’s session back as far as the records go (1871 for the 10-year), or up to four together as lines. Live yields refresh with the rest of the data.'));
+    if (!Y || Y.available === false || !Y.tenors) {
+      root.append(MT.card('Not available yet', null, h('p', null, 'Yield history has not loaded yet. It appears after the next successful update.')), curveCard(), footNote());
+      return;
+    }
+    const order = (Y.order || Object.keys(Y.tenors)).filter((k) => Y.tenors[k]);
+    const st = MT.state.yieldsUi || (MT.state.yieldsUi = { view: '10Y', set: ['2Y', '10Y', '20Y', '30Y'], range: 1, mode: 'candles', win: null });
+    if (st.view !== 'together' && !Y.tenors[st.view]) st.view = order.includes('10Y') ? '10Y' : order[0];
+    st.set = order.filter((k) => st.set.includes(k)).slice(0, YMAX);
+    if (!st.set.length) st.set = order.slice(0, Math.min(YMAX, order.length));
+
+    const tiles = h('div', { class: 'tiles ytiles', role: 'group', 'aria-label': 'Latest yields. Choose one to chart it on its own.' });
+    const viewSeg = h('div', { class: 'seg scroll', role: 'group', 'aria-label': 'Which yield to chart' });
+    const rangeSeg = h('div', { class: 'seg scroll', role: 'group', 'aria-label': 'Time range' });
+    const modeSeg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Chart style' });
+    const chips = h('div', { class: 'filters', role: 'group', 'aria-label': `Yields to show together, up to ${YMAX}` });
+    const head = h('header'), chartBox = h('div'), notes = h('div', { class: 'eranote' });
+    const chartCardEl = h('section', { class: 'card' }, head, h('div', { class: 'ctrlrow' }, h('span', { class: 'lbl' }, 'Range'), rangeSeg, modeSeg), chips, chartBox, notes);
+    let chart = null;
+    const today = fmt.etDate();
+    const qOf = (k) => (Y.tenors[k] || {}).q || {};
+
+    function drawTiles() {
+      MT.clear(tiles);
+      for (const k of order) {
+        const t = Y.tenors[k], q = t.q || {};
+        const live = hasIntraday(t);
+        const dayTxt = q.session === today ? 'today' : `on ${fmt.md(q.session)}`;
+        const b = h('button', { type: 'button', class: 'tile', 'aria-pressed': String(st.view === k) },
+          h('div', { class: 'lab' }, YNAME[k] || k),
+          h('div', { class: 'val' }, q.last != null ? fmt.n(q.last, 2) + '%' : 'n/a'),
+          h('div', { class: 'sub' }, `${bpTxt(q.chg_bp)} ${dayTxt} · 1 yr ${bpTxt(q.y1_bp, 0)}`),
+          h('div', { class: 'meta' }, live ? `Cboe, ${q.time ? fmt.et(q.time) : fmt.md(q.session)}` : `Treasury close, ${fmt.md(q.session)}`));
+        b.addEventListener('click', () => { st.view = k; drawAll(); chartCardEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); });
+        tiles.append(b);
+      }
+    }
+    function drawViewSeg() {
+      MT.clear(viewSeg);
+      for (const k of [...order, 'together']) {
+        const b = h('button', { type: 'button', 'aria-pressed': String(st.view === k) }, k === 'together' ? 'Together' : YNAME[k]);
+        b.addEventListener('click', () => { st.view = k; drawAll(); });
+        viewSeg.append(b);
+      }
+    }
+    function drawModeSeg() {
+      MT.clear(modeSeg);
+      if (st.view === 'together') return;
+      for (const [l, v] of [['Candles', 'candles'], ['Line', 'line']]) {
+        const b = h('button', { type: 'button', 'aria-pressed': String(st.mode === v) }, l);
+        b.addEventListener('click', () => {
+          st.mode = v;
+          for (const x of modeSeg.children) x.setAttribute('aria-pressed', String(x === b));
+          if (chart && chart.setMode) chart.setMode(v);
+          drawHead();
+        });
+        modeSeg.append(b);
+      }
+    }
+    function drawChips() {
+      MT.clear(chips);
+      if (st.view !== 'together') { chips.hidden = true; return; }
+      chips.hidden = false;
+      chips.append(h('span', { class: 'small muted' }, `Show together, up to ${YMAX}`));
+      for (const k of order) {
+        const on = st.set.includes(k), full = !on && st.set.length >= YMAX;
+        const [slot, dash] = YSTYLE[k] || [1, false];
+        const b = h('button', { type: 'button', class: 'chip', 'aria-pressed': String(on), disabled: full,
+          title: full ? `Up to ${YMAX} at once, so each line stays easy to tell apart. Turn one off first.` : null },
+        h('i', { class: `key c${slot}${dash ? ' dash' : ''}`, 'aria-hidden': 'true' }), YNAME[k]);
+        b.addEventListener('click', () => {
+          if (on && st.set.length === 1) { MT.toast('Keep at least one yield on.'); return; }
+          st.set = order.filter((x) => (x === k ? !on : st.set.includes(x)));
+          drawAll();
+        });
+        chips.append(b);
+      }
+    }
+    function drawHead() {
+      MT.clear(head);
+      if (st.view === 'together') {
+        head.append(h('h2', null, 'Yields together'),
+          h('div', { class: 'sub' }, 'Percent, closing yields as lines. The longest record sets the spacing; the 5-year and 20-year are dashed. Drag the strip under the chart to move through history.'));
+      } else {
+        const t = Y.tenors[st.view];
+        head.append(h('h2', null, `${YNAME[st.view]} Treasury yield`),
+          h('div', { class: 'sub' }, `Percent. ${t.name}. ${st.mode === 'line' ? 'Closing yields as a line.' : 'Each candle runs from the first yield of its period to the last; the wick shows the high and low.'} Drag the strip under the chart to move through history.`),
+          st.mode === 'line' ? null : h('div', { class: 'legend', style: { marginTop: '6px' } },
+            h('span', null, h('i', { class: 'key cup', 'aria-hidden': 'true' }), 'Yield rose (hollow blue)'),
+            h('span', null, h('i', { class: 'key cdn', 'aria-hidden': 'true' }), 'Yield fell (filled red)')));
+      }
+    }
+    function drawRange(ext, intraday) {
+      MT.clear(rangeSeg);
+      for (const [label, r] of YRANGES) {
+        const ok = yRangeOk(r, ext, intraday);
+        const b = h('button', { type: 'button', 'aria-pressed': String(st.range === r), disabled: !ok,
+          title: ok ? null : (r === 'd1' || r === 'd5') ? 'No intraday data for this yield: one close a day' : 'Longer than this yield’s history' }, label);
+        b.addEventListener('click', () => {
+          st.range = r; st.win = null;
+          for (const x of rangeSeg.children) x.setAttribute('aria-pressed', String(x === b));
+          const w = yWindow(r, chart.extent(), qFor());
+          chart.setWindow(w[0], w[1]);
+        });
+        rangeSeg.append(b);
+      }
+    }
+    const qFor = () => st.view === 'together' ? qOf(st.set.find((k) => hasIntraday(Y.tenors[k])) || st.set[0]) : qOf(st.view);
+    function drawNotes() {
+      MT.clear(notes);
+      const list = st.view === 'together' ? st.set : [st.view];
+      for (const k of list) {
+        const t = Y.tenors[k];
+        const eras = (t.eras || []).slice().sort((a, b) => a[0].localeCompare(b[0]));
+        if (st.view === 'together') notes.append(h('div', null, h('b', null, `${YNAME[k]}: `), `from ${fmt.my(t.first)}. ${t.source}.`));
+        else {
+          notes.append(h('div', null, h('b', null, 'Where the numbers come from')));
+          for (const e of eras) notes.append(h('div', null, h('b', null, `${yearOf(e[0])}–${yearOf(e[1])}: `), e[2] + '.'));
+          notes.append(h('div', null, h('b', null, 'Latest: '), `${t.source}${t.ohlc_from ? `; opens, highs and lows from ${fmt.mdy(t.ohlc_from)}` : ''}.`));
+        }
+      }
+    }
+    function makeChart() {
+      MT.clear(chartBox);
+      const fmtY = (v) => fmt.n(v, 2) + '%', axY = (v, dp) => fmt.n(v, dp) + '%';
+      const onWindow = (w) => { st.win = w; st.range = null; for (const x of rangeSeg.children) x.setAttribute('aria-pressed', 'false'); };
+      let intraday;
+      if (st.view === 'together') {
+        const series = st.set.map((k) => ({ key: k, name: YNAME[k], short: k, slot: YSTYLE[k][0], dash: YSTYLE[k][1], tiers: Y.tenors[k], gaps: Y.tenors[k].gaps }));
+        chart = MT.chart.compare({ series, fmt: fmtY, axisFmt: axY, onWindow });
+        intraday = st.set.some((k) => hasIntraday(Y.tenors[k]));
+      } else {
+        const t = Y.tenors[st.view];
+        chart = MT.chart.candles({ tiers: t, name: `${YNAME[st.view]} Treasury yield`, fmt: fmtY, axisFmt: axY, mode: st.mode, eras: t.eras, gaps: t.gaps, onWindow });
+        intraday = hasIntraday(t);
+      }
+      chartBox.append(chart.el);
+      const ext = chart.extent();
+      if (st.range != null && !yRangeOk(st.range, ext, intraday)) st.range = 'all';
+      const w = st.range == null && st.win ? st.win : yWindow(st.range ?? 1, ext, qFor());
+      chart.setWindow(w[0], w[1]);
+      drawRange(ext, intraday);
+    }
+    function drawAll() {
+      drawTiles(); drawViewSeg(); drawModeSeg(); drawChips(); drawHead(); makeChart(); drawNotes();
+    }
+
+    const A = Y.auctions || { upcoming: [], recent: [] };
+    const aCols = (done) => [
+      { label: 'Date', render: (x) => h('div', { class: 'name tight' }, `${fmt.wd(x.date)} ${fmt.md(x.date)}`, !done && x.time_et ? h('small', null, x.time_et + ' ET') : null), sort: (x) => x.date },
+      // the amount rides under the security's name so the table fits a half-width card
+      { label: 'Security', render: (x) => h('div', { class: 'name' }, x.title, h('small', null, [x.amount ? '$' + fmt.n(x.amount / 1e9, 0) + 'B' : null, x.term].filter(Boolean).join(' · '))), cls: 'l wrap' },
+      ...(done ? [
+        { label: 'High yield', render: (x) => x.high_yield != null ? fmt.n(x.high_yield, 3) + '%' : 'n/a', sort: (x) => x.high_yield },
+        { label: 'Bid-to-cover', render: (x) => x.bid_to_cover != null ? fmt.n(x.bid_to_cover, 2) + '×' : 'n/a', sort: (x) => x.bid_to_cover },
+      ] : []),
+    ];
+    const qcell = (k, f) => { const v = f(qOf(k)); return v == null ? 'n/a' : bpTxt(v, 0); };
+    const facts = MT.table([
+      { label: 'Yield', render: (k) => h('div', { class: 'name' }, YNAME[k], h('small', null, Y.tenors[k].symbol)) },
+      { label: 'Latest', render: (k) => h('strong', null, qOf(k).last != null ? fmt.n(qOf(k).last, 3) + '%' : 'n/a'), sort: (k) => qOf(k).last },
+      { label: 'Day', render: (k) => bpTxt(qOf(k).chg_bp), sort: (k) => qOf(k).chg_bp },
+      { label: '1 week', render: (k) => qcell(k, (q) => q.w1_bp), sort: (k) => qOf(k).w1_bp, hideSm: true },
+      { label: '1 month', render: (k) => qcell(k, (q) => q.m1_bp), sort: (k) => qOf(k).m1_bp, hideSm: true },
+      { label: 'Year to date', render: (k) => qcell(k, (q) => q.ytd_bp), sort: (k) => qOf(k).ytd_bp },
+      { label: '1 year', render: (k) => qcell(k, (q) => q.y1_bp), sort: (k) => qOf(k).y1_bp },
+      { label: '52-week range', render: (k) => { const q = qOf(k); return q.lo52 && q.hi52 ? `${fmt.n(q.lo52[1], 2)}% to ${fmt.n(q.hi52[1], 2)}%` : 'n/a'; }, hideSm: true },
+      { label: 'History from', render: (k) => fmt.my(Y.tenors[k].first), sort: (k) => Y.tenors[k].first, hideSm: true },
+      { label: 'As of', render: (k) => { const q = qOf(k); return q.time ? `${fmt.md(q.session)}, ${fmt.et(q.time)}` : `${fmt.md(q.session)} close`; }, hideSm: true },
+    ], order, { caption: 'Treasury yields' });
+
+    root.append(tiles,
+      h('div', { class: 'filters', style: { marginTop: '14px' } }, h('span', { class: 'small muted' }, 'Chart'), viewSeg),
+      chartCardEl,
+      h('div', { class: 'grid cols-2', style: { marginTop: '14px' } },
+        curveCard(),
+        MT.card('Treasury auctions', 'Upcoming sales and recent results. A higher bid-to-cover means more bids for each dollar sold.',
+          A.upcoming.length ? h('div', null, h('h3', null, 'Coming up'), MT.table(aCols(false), A.upcoming, { caption: 'Upcoming Treasury auctions' })) : h('p', { class: 'small muted' }, 'No notes or bonds scheduled in the next few days.'),
+          A.recent.length ? h('div', { style: { marginTop: '10px' } }, h('h3', null, 'Recent results'), MT.table(aCols(true), A.recent.slice(0, 8), { caption: 'Recent Treasury auction results' })) : null,
+          MT.source('Source: ', MT.link('TreasuryDirect auction data', 'https://www.treasurydirect.gov/auctions/upcoming/'), '. Bills are left out.'))),
+      h('h2', { class: 'section-title' }, 'Every yield, latest'),
+      MT.card(null, 'Changes in basis points (bp): 100 bp is one percentage point.', facts),
+      h('div', { style: { marginTop: '14px' } }, MT.card('How the yield charts are built', null, h('ul', { class: 'method' },
+        h('li', null, 'Live yields: Cboe’s 13-week, 5-, 10- and 30-year yield indexes (^IRX, ^FVX, ^TNX, ^TYX) via Yahoo Finance, delayed, with 5-minute candles for the latest session and 30-minute candles for the last five. The 2- and 20-year come from the US Treasury’s daily par yield curve and FRED (DGS2, DGS20): one close a day, no intraday.'),
+        h('li', null, 'Older history: monthly averages from FRED (TB3MS from 1934, GS5, GS10 and GS20 from 1953, and the long-term Treasury composite LTGOVTBD from 1925), and before that Robert Shiller’s long-term interest rate back to 1871, which has one figure a year before 1953 with the months between filled in on a straight line. Hover a candle to see which source it comes from.'),
+        h('li', null, 'Where only closing yields exist (before late 1993 for the Cboe indexes, and always for the 2- and 20-year), a daily candle runs from one close to the next and has no wicks; weekly and longer candles span the highest and lowest close. Monthly-average stretches show averages, not the month’s actual first and last yields.'),
+        h('li', null, 'The Treasury stopped publishing a 20-year yield from 1987 to September 1993; that stretch uses the long-term composite and is marked in the hover box. The together view uses monthly points whenever the window touches a gap like this.'),
+        h('li', null, 'The 13-week bill index (^IRX) is quoted on a discount basis, so it reads a little below the Treasury’s 3-month par yield. Each Cboe index is checked against the Treasury curve on every update (Sources page).'),
+        h('li', null, `The together view shows up to ${YMAX} yields at once and keeps each one’s color and line style fixed, so a yield never changes look when others are added or removed.`)),
+      MT.source('Sources: ', MT.link('Cboe', 'https://www.cboe.com/us/indices/'), ', ', MT.link('US Treasury', 'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView?type=daily_treasury_yield_curve'), ', FRED (',
+        ['DGS2', 'DGS20', 'TB3MS', 'GS5', 'GS10', 'GS20', 'LTGOVTBD'].map((id, i) => [i ? ', ' : '', MT.link(id, `https://fred.stlouisfed.org/series/${id}`)]), '), ',
+        MT.link('Robert Shiller’s data', 'http://www.econ.yale.edu/~shiller/data.htm'), '.'))),
+      footNote());
+    drawAll();
+  };
 
   /* ------------------------------------------------------------ Inflation */
   P.inflation = async function (root) {
@@ -688,7 +1049,7 @@
           fmt: (v) => fmt.n(v, 1), axisFmt: (v, dp) => fmt.n(v, dp), refs: [{ y: 100, label: 'Start' }], label: 'AI basket vs S&P 500 indexed' }), yahooFoot()),
         filingsCard()),
       h('h2', { class: 'section-title' }, 'Every AI name we track'),
-      MT.card(null, 'Click a column to sort. "From 3-yr peak" compares today’s price with the highest close in the last three years (or since listing).', marketTable(AI_WIDE, { caption: 'AI ecosystem stocks' })),
+      MT.card(null, 'Click a column to sort. "From 3-yr peak" compares today’s price with the highest close in the last three years (or since listing).', marketTable(AI_WIDE, { caption: 'AI ecosystem stocks', earn: true })),
       h('div', { class: 'note', style: { marginTop: '14px' } }, 'Disclosure: this app was built with Claude, an AI model made by Anthropic. Anthropic trades as ANT and is shown with exactly the same calculations as every other company. The app itself uses no AI.'),
       footNote());
   };
@@ -743,7 +1104,7 @@
           { name: 'Chip index (SOX)', short: 'SOX', rows: mktRows('^SOX') }, { name: 'AI leaders basket', short: 'AI', rows: (MT.state.charts_markets.baskets || {}).ai || [] }], yrs)
           .map((x, i) => ({ ...x, slot: i + 1 })), fmt: (v) => fmt.n(v, 1), axisFmt: (v, dp) => fmt.n(v, dp), refs: [{ y: 100, label: 'Start' }], label: 'Memory basket vs SOX indexed' }), yahooFoot()),
       h('h2', { class: 'section-title' }, 'Memory and chip stocks'),
-      MT.card(null, null, marketTable([...MEMORY, '^SOX', 'SMH', 'NVDA', 'AMD', 'TSM', 'AVGO', 'ASML'], { caption: 'Memory and chip stocks' })),
+      MT.card(null, 'Next report dates marked “Est.” are estimates.', marketTable([...MEMORY, '^SOX', 'SMH', 'NVDA', 'AMD', 'TSM', 'AVGO', 'ASML'], { caption: 'Memory and chip stocks', earn: true })),
       footNote());
   };
 
@@ -793,23 +1154,141 @@
       footNote());
   };
 
-  /* ------------------------------------------------------------ 100-year lens */
+  /* ------------------------------------------------------------ 150-year lens */
+  const SIGNED = new Set(['mom12', 'dd', 'earn', 'real', 'curve']);
+  function lensVal(meas, v) {
+    if (v == null || !isFinite(v)) return 'n/a';
+    if (meas.unit === 'x') return fmt.n(v, meas.dp);
+    if (meas.unit === 'pt') return `${v > 0 ? '+' : ''}${fmt.n(v, meas.dp)} pt`;
+    return SIGNED.has(meas.key) ? fmt.spct(v, meas.dp) : fmt.pct(v, meas.dp);
+  }
+  const offTxt = (k) => k === 0 ? 'that month' : `${k > 0 ? '+' : '−'}${Math.abs(k)} mo`;
+  const outTxt = (v) => v == null ? h('span', { class: 'muted' }, 'not yet') : MT.delta(v, 1);
+
+  function lensSection(X) {
+    const st = MT.state.lensUi || (MT.state.lensUi = { pick: null });
+    const all = [...X.matches.map((m, i) => ({ ...m, kind: 'match', rank: i + 1 })), ...X.peaks.map((p) => ({ ...p, kind: 'peak' }))];
+    if (!all.some((p) => p.month === st.pick)) st.pick = X.matches[0].month;
+    const meas = [...X.measures, ...X.extras];
+    const m0 = X.matches[0];
+    const lower12 = X.matches.filter((m) => m.out.r12 != null && m.out.r12 < 0).length, known12 = X.matches.filter((m) => m.out.r12 != null).length;
+    const lede = h('p', { class: 'lede' },
+      `On five measures (valuation, the long-term interest rate, inflation, the S&P 500’s 12-month change and its distance from its record), the month most like ${X.label} since ${X.pool.from.slice(0, 4)} is ${m0.label}. `,
+      `${known12 ? `Of the ${X.k} closest matches, ${lower12} ${lower12 === 1 ? 'was' : 'were'} lower 12 months later and ${known12 - lower12} higher` : ''}${known12 < X.k ? ` (${X.k - known12} too recent to know)` : ''}. `,
+      `Valuation today ranks in the ${fmt.ord(X.pct.cape)} percentile of all months since ${X.pool.from.slice(0, 4)}.`);
+
+    const chipsBox = h('div');
+    const body = h('div');
+    function chipRow(title, list) {
+      return h('div', { style: { marginBottom: '8px' } }, h('div', { class: 'small muted', style: { marginBottom: '4px' } }, title),
+        h('div', { class: 'chips', role: 'group', 'aria-label': title }, list.map((p) => {
+          const b = h('button', { type: 'button', class: 'chip', 'aria-pressed': String(st.pick === p.month) },
+            p.kind === 'match' ? p.label : (p.title || p.label).replace(/^The /, ''), h('small', null, p.kind === 'match' ? `#${p.rank}` : p.label));
+          b.addEventListener('click', () => { st.pick = p.month; drawChips(); drawBody(); });
+          return b;
+        })));
+    }
+    function drawChips() {
+      MT.clear(chipsBox);
+      chipsBox.append(chipRow(`Closest matches to ${X.label}, closest first`, all.filter((p) => p.kind === 'match')),
+        chipRow('Famous market peaks, for comparison', all.filter((p) => p.kind === 'peak')));
+    }
+    function evList(list) {
+      if (!list || !list.length) return h('p', { class: 'small muted' }, 'No listed events in this stretch.');
+      return h('ul', { class: 'evlist' }, list.map((e) => h('li', null, h('span', { class: 'off' }, offTxt(e.offset)), h('span', null, h('strong', null, e.label + ': '), e.text))));
+    }
+    function drawBody() {
+      MT.clear(body);
+      const p = all.find((x) => x.month === st.pick) || all[0];
+      const name = p.title ? `${p.label} (${p.title.replace(/^The /, 'the ')})` : p.label;
+      const rows = meas.map((ms) => ({ ms, now: X.now[ms.key], then: p.values[ms.key], core: X.measures.includes(ms) }));
+      const table = MT.table([
+        { label: 'Measure', cls: 'l wrap', render: (r) => h('div', { class: 'name' }, r.ms.label, h('small', null, r.core ? 'used for matching' : 'for context')) },
+        { label: X.label, render: (r) => h('strong', null, lensVal(r.ms, r.now)) },
+        { label: p.label, render: (r) => h('strong', null, lensVal(r.ms, r.then)) },
+        { label: 'Today’s rank', render: (r) => r.core && X.pct[r.ms.key] != null ? MT.pctBar(X.pct[r.ms.key]) : h('span', { class: 'muted' }, '–'), hideSm: true },
+      ], rows, { stack: false, caption: `${X.label} compared with ${p.label}` });
+      const O = p.out || {};
+      const outs = h('div', { class: 'outs' }, [['1 month later', O.r1], ['3 months later', O.r3], ['12 months later', O.r12], ['3 years later', O.r36],
+        ['Worst point within 3 years', O.worst36], ['Best point within 3 years', O.best36]].map(([l, v]) =>
+        h('div', null, h('div', { class: 'lab' }, l), h('div', { class: 'val' }, v == null ? h('span', { class: 'muted' }, 'not yet') : fmt.spct(v, 1)))));
+      const cats = Array.from({ length: 2 * X.win + 1 }, (_, i) => { const k = i - X.win; return k === 0 ? '0' : `${k > 0 ? '+' : '−'}${Math.abs(k)}`; });
+      const series = [{ name: `${X.label} (to date)`, short: 'Today', rows: X.today_path.map((v, i) => [cats[i], v]).filter((r) => r[1] != null), slot: 1 },
+        { name: p.label, short: p.label, rows: p.path.map((v, i) => [cats[i], v]).filter((r) => r[1] != null), slot: 2 }];
+      body.append(
+        h('div', { class: 'vs' },
+          MT.card(`${X.label} next to ${name}`, p.kind === 'match' ? `Match #${p.rank} of ${X.k}; distance ${fmt.n(p.distance, 2)} (0 would be identical).` : `A famous peak, shown for comparison; distance from today ${fmt.n(p.distance, 2)}.`,
+            table),
+          MT.card(`What happened after ${p.label}`, 'S&P 500 price change from that month’s average level (dividends not included).', outs,
+            h('h3', { style: { marginTop: '14px' } }, `Events around ${p.label}`), evList(p.events))),
+        h('div', { class: 'vs', style: { marginTop: '14px' } },
+          chartCard(`The path: ${p.label} and today`, `S&P 500, indexed to 100 at the month (0). Months before (−) and after (+). Today’s line stops at ${X.label}.`,
+            MT.chart.line({ series, cats, fmt: (v) => fmt.n(v, 1), axisFmt: (v, dp) => fmt.n(v, dp), refs: [{ y: 100, label: 'At the month' }], label: `S&P 500 path around ${p.label} and today` }),
+            MT.source('Source: Robert Shiller’s monthly S&P 500 data (Yale), with Yahoo Finance for the latest months.')),
+          MT.card(`Events around ${X.label}`, 'The last two years.', evList(X.today_events))));
+    }
+    drawChips();
+    drawBody();
+    const periods = [{ month: X.month, label: X.label, title: 'Today', values: X.now, out: {}, kind: 'today' }, ...all];
+    const SHORTL = { cape: 'CAPE', rate: 'Long rate', infl: 'Inflation', mom12: '12-mo change', dd: 'Below record' };
+    const pcol = (key) => { const ms = meas.find((x) => x.key === key); return { label: SHORTL[key] || ms.label, render: (r) => lensVal(ms, r.values[key]), sort: (r) => r.values[key], hideSm: key !== 'cape' }; };
+    return [lede, MT.card('Pick a period to compare', null, chipsBox), h('div', { style: { height: '14px' } }), body,
+      h('div', { style: { marginTop: '14px' } }, MT.card('Every period side by side', 'Today, the closest matches and the famous peaks. Changes are the S&P 500’s price from that month.',
+        MT.table([
+          { label: 'Period', render: (r) => h('div', { class: 'name' }, r.label, h('small', null, r.kind === 'today' ? 'today' : r.kind === 'match' ? `match #${r.rank}` : r.title)) },
+          pcol('cape'), pcol('rate'), pcol('infl'), pcol('mom12'), pcol('dd'),
+          { label: '12 mo later', render: (r) => r.kind === 'today' ? '–' : outTxt(r.out.r12), sort: (r) => r.out.r12 },
+          { label: '3 yr later', render: (r) => r.kind === 'today' ? '–' : outTxt(r.out.r36), sort: (r) => r.out.r36 },
+          { label: 'Worst in 3 yr', render: (r) => r.kind === 'today' ? '–' : (r.out.worst36 == null ? h('span', { class: 'muted' }, 'not yet') : fmt.spct(r.out.worst36, 1)), sort: (r) => r.out.worst36, hideSm: true },
+        ], periods, { caption: 'Periods compared' })))];
+  }
+
+  function eqgdpSection(eg) {
+    const E = MT.state.lens?.eqgdp;
+    // the yearly readings before 1951 are left off the line, which is quarterly from then on
+    const rows = (MT.state.charts_macro?.equity_gdp || []).filter((r) => r[0] >= '1951');
+    if (!eg || !rows.length) return null;
+    const marks = (E?.peaks || []).map((p) => ({ x: p.quarter, y: p.ratio, label: p.label.slice(-4) }));
+    const facts = eqgdpFacts();
+    const chart = chartCard('US stock-market value as a share of GDP',
+      `Market value of US nonfinancial corporate equities divided by GDP, percent, quarterly since 1951. Latest ${fmt.n(eg.value, 0)}% (${fmt.q(eg.date)}). Dots mark past peaks.`,
+      MT.chart.line({ series: [{ name: 'Equities / GDP', rows }], marks, fmt: (v) => fmt.n(v, 0) + '%', axisFmt: (v, dp) => fmt.n(v, dp) + '%', label: 'Corporate equities as a share of GDP, with past peaks marked' }),
+      MT.source('Source: Federal Reserve Z.1 Financial Accounts via FRED (', MT.link('NCBEILQ027S', 'https://fred.stlouisfed.org/series/NCBEILQ027S'), ', ',
+        MT.link('GDP', 'https://fred.stlouisfed.org/series/GDP'), '). The ratio has no 1929 equivalent.'));
+    if (!E || !E.peaks.length) return chart;
+    return h('div', null, chart, h('div', { style: { height: '14px' } }),
+      MT.card('Past peaks in stocks against GDP, and what followed',
+        'Each peak is the highest quarter within two years either side and was followed by a fall of 20% or more in the ratio. Picked with hindsight: these show what followed a peak, not how to spot one at the time.',
+        facts ? h('div', { class: 'sides', style: { marginBottom: '12px' } },
+          h('div', { class: 'side mini bear' }, h('div', { class: 'st' }, h('span', { class: 'ic', 'aria-hidden': 'true' }, '▼ '), 'The bearish reading'), h('p', { class: 'small' }, facts.bear,
+            ` The deepest fall ranged from ${fmt.spct(facts.hi, 0)} to ${fmt.spct(facts.lo, 0)}.`)),
+          facts.bull ? h('div', { class: 'side mini bull' }, h('div', { class: 'st' }, h('span', { class: 'ic', 'aria-hidden': 'true' }, '▲ '), 'The other side'), h('p', { class: 'small' }, facts.bull)) : null) : null,
+        MT.table([
+          { label: 'Peak', render: (p) => h('div', { class: 'name' }, p.label, h('small', null, `${fmt.n(p.ratio, 0)}% of GDP`)), sort: (p) => p.quarter },
+          { label: 'Ratio low', render: (p) => h('div', { class: 'name' }, `${fmt.n(p.low_ratio, 0)}%`, h('small', null, `${p.low_ratio_label}, ${fmt.spct(p.ratio_drop, 0)}`)), sort: (p) => p.ratio_drop },
+          { label: 'S&P 500 deepest fall in 3 years', render: (p) => h('strong', null, fmt.spct(p.spx_drop, 1)), sort: (p) => p.spx_drop },
+          { label: 'Low reached', render: (p) => `${fmt.mdy(p.spx_low_day)}, ${p.months_to_low} mo later`, sort: (p) => p.months_to_low, hideSm: true },
+        ], E.peaks.slice().reverse(), { caption: 'Past peaks in stocks as a share of GDP' }),
+        MT.source(`The S&P 500 fall is measured from the close at the end of the peak quarter to the lowest close in the next three years. Today: ${fmt.n(E.now, 0)}% (${E.now_label})${E.is_record ? ', a record' : ''}.`)));
+  }
+
   P.lens = async function (root) {
     await MT.need('charts_macro');
+    try { await MT.need('lens'); } catch (e) { /* the comparison is left out without it */ }
+    try { await MT.need('odds'); } catch (e) { /* the record-share note is left out without it */ }
     const d = L();
-    const eg = d.equity_gdp;
-    root.append(pageHead('The 100-year lens', 'The late 1920s next to today: what rhymes, what does not, and what has changed since. Live rows update with the data.'),
-      MT.card('1929 then, today now', null,
+    const X = MT.state.lens;
+    root.append(pageHead('The 150-year lens', 'Today next to every month since 1871: the closest matches, the famous peaks, the events around them and what happened next. History rhymes; it does not repeat.'));
+    if (X && X.available !== false && X.matches && X.matches.length) root.append(...lensSection(X));
+    else root.append(MT.card('Comparison not available yet', null, h('p', null, 'The monthly history since 1871 has not loaded yet. It appears after the next successful update.')));
+    root.append(h('h2', { class: 'section-title' }, 'Stocks against the size of the economy'), eqgdpSection(d.equity_gdp),
+      h('h2', { class: 'section-title' }, '1929 then, today now'),
+      MT.card(null, null,
         MT.table([
           { label: 'Theme', render: (r) => r.theme },
           { label: 'Late 1920s', render: (r) => r.then, cls: 'l wrap' },
           { label: 'Today', render: (r) => h('span', null, r.now, r.live ? h('span', { class: 'live', title: 'Updates with the data' }, 'live') : null), cls: 'l wrap' },
         ], d.lens, { cls: 'lens', caption: '1920s compared with today' })),
-      h('div', { style: { height: '14px' } }),
-      eg ? chartCard('US stock-market value as a share of GDP', `Market value of US nonfinancial corporate equities divided by GDP, percent, quarterly since 1951. Latest ${fmt.n(eg.value, 0)}% (${fmt.q(eg.date)}).`,
-        MT.chart.line({ series: [{ name: 'Equities / GDP', rows: MT.state.charts_macro.equity_gdp || [] }], fmt: (v) => fmt.n(v, 0) + '%', axisFmt: (v, dp) => fmt.n(v, dp) + '%', label: 'Corporate equities as a share of GDP' }),
-        MT.source('Source: Federal Reserve Z.1 Financial Accounts via FRED (', MT.link('NCBEILQ027S', 'https://fred.stlouisfed.org/series/NCBEILQ027S'), ', ',
-          MT.link('GDP', 'https://fred.stlouisfed.org/series/GDP'), '). This ratio has no 1929 equivalent; the series starts in 1951.')) : null,
       h('div', { class: 'grid cols-2', style: { marginTop: '14px' } },
         MT.card('What is different now', null, h('ul', { class: 'steps' },
           h('li', null, 'Deposit insurance (FDIC, 1933): bank runs on small savers are rare; 2026 failures paid depositors in full.'),
@@ -823,6 +1302,12 @@
           h('li', null, 'A flood of new shares from record listings.'),
           h('li', null, 'A central bank raising rates into a peak, and high tariffs.'),
           h('li', null, 'Valuations can stay extreme for years: 1996 to 2000 is the reminder.')))),
+      X && X.matches ? h('div', { style: { marginTop: '14px' } }, MT.card('How the lens works', null, h('ul', { class: 'method' },
+        h('li', null, `Data: Robert Shiller’s monthly S&P 500 prices, earnings, consumer prices and long-term interest rate since ${fmt.my(X.first_month + '-01')} (Yale), with FRED and Yahoo Finance for the latest months. Like Shiller’s data, S&P 500 readings use monthly average prices, so they differ a little from month-end closes.`),
+        h('li', null, `Matching: the five measures are put in standard units over every month from ${fmt.my(X.pool.from + '-01')} to ${fmt.my(X.pool.to + '-01')} (${X.pool.months.toLocaleString()} months). The ${X.k} closest months to today are the matches, at least ${X.sep_months} months apart, leaving out the last ${X.recent_months} months.`),
+        h('li', null, 'CAPE is the S&P 500’s price divided by the 10-year average of inflation-adjusted earnings. Inflation is the 12-month change in consumer prices. The extra measures are for context and do not affect the matching.'),
+        h('li', null, 'Famous peaks are shown whether or not they are close to today. Events come from a fixed list of dated public events in the app’s reference data.'),
+        h('li', null, 'Five matches is a very small sample, and every era had its own rules, money and markets. Not investment advice.')))) : null,
       footNote());
   };
 
@@ -871,15 +1356,18 @@
   };
 
   /* ------------------------------------------------------------ Calendar */
+  const CAL_KINDS = [['All', null], ['Fed', ['fed']], ['Economic data', ['data']], ['Earnings and companies', ['earnings', 'filing', 'supply']],
+    ['Treasury auctions', ['auction']], ['Other central banks', ['global']], ['Market hours and expirations', ['market']]];
   P.calendar = async function (root) {
     const ev = L().calendar || [];
-    const st = MT.state.calUi || (MT.state.calUi = { major: false });
+    const st = MT.state.calUi || (MT.state.calUi = { major: false, kind: 0 });
     const now = Date.now();
+    const isPast = (e) => (e.utc ? Date.parse(e.utc) : MT.day(e.date).getTime() + 86400000) < now;
     const box = h('div');
     function draw() {
       MT.clear(box);
-      const list = ev.filter((e) => !st.major || e.importance >= 3);
-      const isPast = (e) => (e.utc ? Date.parse(e.utc) : MT.day(e.date).getTime() + 86400000) < now;
+      const kinds = CAL_KINDS[st.kind][1];
+      const list = ev.filter((e) => (!st.major || e.importance >= 3) && (!kinds || kinds.includes(e.kind)));
       const fut = list.filter((e) => !isPast(e)), past = list.filter(isPast).reverse();
       const groups = h('div', { class: 'list' });
       let lastDay = null;
@@ -892,18 +1380,91 @@
         }
         groups.append(eventRow(e));
       }
-      box.append(MT.card('Coming up', `${fut.length} events in the next four months.`, fut.length ? groups : h('div', { class: 'empty' }, 'Nothing scheduled.')),
+      box.append(MT.card('Coming up', `${fut.length} event${fut.length === 1 ? '' : 's'} in the next four months.`, fut.length ? groups : h('div', { class: 'empty' }, 'Nothing scheduled.')),
         h('div', { style: { height: '14px' } }),
-        MT.card('Recently released', 'The last ten days.', past.length ? h('div', { class: 'list' }, past.map(eventRow)) : h('div', { class: 'empty' }, 'Nothing in the last ten days.')));
+        MT.card('Recently passed', 'The last ten days.', past.length ? h('div', { class: 'list' }, past.map(eventRow)) : h('div', { class: 'empty' }, 'Nothing in the last ten days.')));
     }
-    const seg = h('div', { class: 'seg' }, [['All releases', false], ['Major only', true]].map(([l, v]) => {
+    const seg = h('div', { class: 'seg' }, [['All importance', false], ['Major only', true]].map(([l, v]) => {
       const b = h('button', { type: 'button', 'aria-pressed': String(st.major === v) }, l);
       b.addEventListener('click', () => { st.major = v; seg.querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x === b))); draw(); });
       return b;
     }));
-    root.append(pageHead('Calendar', 'Fed decisions, official data releases and company events. Times are US Eastern; your local time is shown when it differs.'),
-      h('div', { class: 'filters' }, seg), box,
-      h('p', { class: 'foot-note' }, `Sources: Federal Reserve FOMC calendar, BEA release calendar, BLS release schedules (checked by hand ${'on ' + (ev.find((e) => e.source === 'BLS')?.note || '').replace('Schedule checked ', '')}; BLS blocks automated readers), Labor Department claims schedule rule, and company events entered by hand.`));
+    const count = (kinds) => ev.filter((e) => !isPast(e) && (!kinds || kinds.includes(e.kind))).length;
+    const chips = h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter events by kind' },
+      CAL_KINDS.map(([l, kinds], i) => {
+        const n = count(kinds);
+        const b = h('button', { class: 'chip', type: 'button', 'aria-pressed': String(st.kind === i), disabled: !n && i !== st.kind }, l, h('small', null, String(n)));
+        b.addEventListener('click', () => { st.kind = i; chips.querySelectorAll('.chip').forEach((x) => x.setAttribute('aria-pressed', String(x === b))); draw(); });
+        return b;
+      }));
+    root.append(pageHead('Calendar', 'Fed decisions and speeches, official data, Treasury auctions, other central banks, earnings and market dates. Times are US Eastern; your local time is shown when it differs.'),
+      chips, h('div', { class: 'filters' }, seg), box,
+      h('p', { class: 'foot-note' }, `Sources: Federal Reserve FOMC and events calendars, BEA release calendar, BLS release schedules (checked by hand ${'on ' + (ev.find((e) => e.source === 'BLS')?.note || '').replace('Schedule checked ', '')}; BLS blocks automated readers), the Labor Department’s jobless-claims schedule rule, TreasuryDirect’s auction schedule, the ECB, Bank of England and Bank of Japan meeting calendars, exchange rules for holidays and option expirations, and company investor-relations pages and SEC filing dates for earnings. Dates marked “Est.” are estimates and say how they were made.`));
+    draw();
+  };
+
+  /* ------------------------------------------------------------ Earnings */
+  const ETAGS = [['All', null], ['Market leaders', 'leader'], ['AI', 'ai'], ['Memory', 'memory']];
+  const ETIMING = { after: 'After the close', before: 'Before the open' };
+  const EBASIS = { confirmed: 'Date announced by the company', last_year: 'Estimate: a year after the same report last year (SEC filing dates)', usual: 'Estimate: the company’s usual report week; not yet announced' };
+  const earnFor = (sym) => (L().earnings || []).find((r) => r.sym === sym);
+  function nextReport(sym) {
+    const r = earnFor(sym);
+    if (!r || !r.next) return h('span', { class: 'muted' }, '–');
+    return h('span', { class: 'nowrap' }, fmt.md(r.next), r.basis !== 'confirmed' ? h('span', { class: 'badge est', title: EBASIS[r.basis] || 'Estimate' }, 'Est.') : null);
+  }
+  const mondayOf = (iso) => { const d = MT.day(iso); const k = (d.getUTCDay() + 6) % 7; return new Date(d.getTime() - k * 86400000).toISOString().slice(0, 10); };
+
+  P.earnings = async function (root) {
+    const rows = (L().earnings || []).slice().sort((a, b) => (a.next || '9999').localeCompare(b.next || '9999') || a.name.localeCompare(b.name));
+    const st = MT.state.earnUi || (MT.state.earnUi = { tag: null });
+    const box = h('div');
+    const today = fmt.etDate();
+    const thisMon = mondayOf(today);
+    const nextMon = new Date(MT.day(thisMon).getTime() + 7 * 86400000).toISOString().slice(0, 10);
+    const ms = (r) => r.mega ? h('span', { class: 'tag' }, 'Largest') : null;
+    function row(r) {
+      const days = r.next ? Math.round((MT.day(r.next) - MT.day(today)) / 86400000) : null;
+      const cd = days == null ? '' : days < 0 ? 'Passed' : days === 0 ? 'Today' : days === 1 ? 'Tomorrow' : `in ${days} days`;
+      return h('div', { class: 'ev' + (days != null && days < 0 ? ' past' : '') },
+        h('div', { class: 'when' }, r.next ? `${fmt.wd(r.next)} ${fmt.md(r.next)}` : 'Not set', h('small', null, ETIMING[r.timing] || 'Time not set')),
+        h('div', { class: 'what' }, r.name, r.basis && r.basis !== 'confirmed' ? h('span', { class: 'badge est', title: EBASIS[r.basis] }, 'Est.') : null,
+          h('small', null, h('span', { class: 'tagrow' }, h('span', { class: 'tag' }, r.sym), (r.tags || []).map((t) => h('span', { class: 'tag' }, (ETAGS.find((x) => x[1] === t) || [t])[0])), ms(r)),
+            ' ', r.basis ? EBASIS[r.basis] : 'No report date yet', r.checked && r.basis === 'confirmed' ? ` (checked ${fmt.mdy(r.checked)})` : '',
+            ' · ', MT.link(r.basis === 'confirmed' && r.source ? r.source : 'Investor relations', r.source_url || r.ir))),
+        h('div', { class: 'cd' }, cd));
+    }
+    function draw() {
+      MT.clear(box);
+      const list = rows.filter((r) => !st.tag || (r.tags || []).includes(st.tag));
+      const dated = list.filter((r) => r.next && r.next >= thisMon), undated = list.filter((r) => !r.next || r.next < thisMon);
+      const groups = h('div', { class: 'list' });
+      let lastWeek = null;
+      for (const r of dated) {
+        const wk = mondayOf(r.next);
+        if (wk !== lastWeek) {
+          lastWeek = wk;
+          groups.append(h('div', { class: 'daygroup' }, wk === thisMon ? 'This week' : wk === nextMon ? 'Next week' : `Week of ${fmt.mdy(wk)}`));
+        }
+        groups.append(row(r));
+      }
+      const conf = dated.filter((r) => r.basis === 'confirmed').length;
+      box.append(MT.card('Report dates', `${dated.length} compan${dated.length === 1 ? 'y' : 'ies'} with a date; ${conf} confirmed by the company, ${dated.length - conf} estimated.`,
+        dated.length ? groups : h('div', { class: 'empty' }, 'No dates.')),
+      undated.length ? h('div', { style: { marginTop: '14px' } }, MT.card('No report date yet', 'Recent listings and companies without a usable pattern of past report dates.',
+        h('div', { class: 'list' }, undated.map(row)))) : null);
+    }
+    const chips = h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter companies' },
+      ETAGS.map(([l, t]) => {
+        const n = rows.filter((r) => !t || (r.tags || []).includes(t)).length;
+        const b = h('button', { class: 'chip', type: 'button', 'aria-pressed': String(st.tag === t) }, l, h('small', null, String(n)));
+        b.addEventListener('click', () => { st.tag = t; chips.querySelectorAll('.chip').forEach((x) => x.setAttribute('aria-pressed', String(x === b))); draw(); });
+        return b;
+      }));
+    root.append(pageHead('Earnings calendar', 'When the market leaders and the AI and memory companies report. Dates a company has announced are marked as such; every other date is an estimate and is labeled “Est.”.'),
+      chips, box,
+      h('p', { class: 'foot-note' }, 'After the close means after 4 p.m. US Eastern; before the open means before 9:30 a.m. Korean and Japanese companies report in their own time zones. Estimates come from the same report a year earlier (SEC filing dates) or from the company’s usual report week, and change to the announced date once it is entered. Dates also appear on the Calendar page.'),
+      footNote());
     draw();
   };
 
@@ -944,7 +1505,7 @@
       h('div', { class: 'tiles' },
         stile('Sources answering', `${hl.ok} of ${hl.ok + hl.failed}`, hl.failed ? 'Failed sources keep their last good copy, marked late' : hl.partial ? 'Some parts of a source did not answer; they keep their last good copy' : 'All sources answered on the last run', 'Health check'),
         stile('Cross-checks passing', `${okChecks} of ${hl.checks.length}`, 'The same number from two sources must agree', 'Health check'),
-        stile('Last build', fmt.et(d.meta.built), `${fmt.mdy(d.meta.today_et)} · took ${d.meta.seconds} s`, 'Engine v' + d.meta.version)),
+        stile('Last build', fmt.et(d.meta.built), `${fmt.mdy(d.meta.today_et)} · took ${d.meta.seconds} s` + (d.meta.next_min ? ` · next due about ${Math.round(d.meta.next_min)} min later` : ''), 'Engine v' + d.meta.version)),
       h('div', { class: 'grid cols-2', style: { marginTop: '14px' } },
         MT.card('Data sources', 'Status on the last run. "Cached" means the copy was fresh enough not to ask again.',
           MT.table([
@@ -966,6 +1527,7 @@
           h('li', null, 'A series is marked late when its newest value is older than its normal release cycle allows.'))),
         MT.card('Markets', null, h('ul', { class: 'steps small' },
           h('li', null, 'Daily closes and the latest price come from Yahoo Finance; prices can be delayed by 15 minutes or more.'),
+          h('li', null, 'While US markets are open the Windows program asks for new prices and yields every minute (the pace is in its settings); the website gets new data about every 5 minutes, the shortest step GitHub’s scheduler allows. News is fetched about every 4 minutes, official data around its release times, history once or twice a day.'),
           h('li', null, '"From 3-yr peak" compares the latest price with the highest close in the last three years (or since listing).'),
           h('li', null, 'Baskets are equal-weight averages of each member’s price indexed to 100.'),
           h('li', null, 'Breadth is the share of tracked stocks and funds trading above their 200-day average.'))),
@@ -999,7 +1561,7 @@
     const prog = MT.isProgram && window.pywebview;
     root.append(pageHead('Install and share', 'Use Market Truths on your phone, on other computers, or as a file you can send.'),
       h('div', { class: 'grid cols-2' },
-        MT.card('On your phone', 'Works on iPhone and Android, and keeps the last data for offline use.',
+        MT.card('On your phone', 'Works on iPhone and Android, and keeps the last data for offline use. New data about every 5 minutes during the US market day, hourly at other times.',
           h('ol', { class: 'steps' },
             h('li', null, 'Open ', MT.link(pages, pages), ' on the phone.'),
             h('li', null, 'iPhone (Safari): tap Share, then Add to Home Screen.'),
@@ -1007,7 +1569,7 @@
           h('div', { style: { display: 'flex', gap: '16px', alignItems: 'center', marginTop: '10px', flexWrap: 'wrap' } },
             h('img', { class: 'qr', src: 'icons/qr.svg', alt: 'QR code that opens the phone app' }),
             h('p', { class: 'small muted', style: { maxWidth: '260px' } }, 'Point the phone camera at this code to open the app.'))),
-        MT.card('On a Windows PC', 'A full program that fetches its own data every hour, even when this website is down.',
+        MT.card('On a Windows PC', 'A full program that fetches its own data, every minute while US markets are open, even when this website is down.',
           h('p', { class: 'small' }, 'Download the installer (or the portable ZIP) from the releases page, run it and pick Market Truths from the Start menu. Windows may warn that the publisher is unknown because the program is not code-signed: choose More info, then Run anyway.'),
           h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
             h('a', { class: 'btn primary', href: (d.meta.repo_url || '') + '/releases/latest' }, 'Download for Windows'),

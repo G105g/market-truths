@@ -136,7 +136,10 @@ def fred_stats(s: config.Series, rows: list[list], today: dt.date, stale_fetch: 
     last_d, last_v = rows[-1]
     age = (today - day(last_d)).days
     out = {"id": s.id, "name": s.name, "page": s.page, "kind": s.kind, "unit": s.unit, "dp": s.dp, "freq": freq,
-           "date": last_d, "age_days": age, "stale": stale_fetch or age > (s.max_age or MAX_AGE[freq]),
+           "date": last_d, "age_days": age, "stale": age > (s.max_age or MAX_AGE[freq]),
+           # a failed refresh keeps the last good copy; it is reported on the Sources page, and the series counts as
+           # late only when that copy is older than its release cycle allows
+           "fetch_failed": bool(stale_fetch),
            "valid": s.lo <= last_v <= s.hi, "source": "FRED", "url": f"https://fred.stlouisfed.org/series/{s.id}"}
     if s.kind == "index":
         yoy = pct_change_series(rows, freq, 12)

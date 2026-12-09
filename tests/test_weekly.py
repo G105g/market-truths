@@ -61,6 +61,26 @@ class WeeklyTests(unittest.TestCase):
         self.assertIn("&lt;script&gt;", page)
         self.assertNotIn("vs 1 week", page)  # no week-old snapshot yet
 
+    def test_coming_up_keeps_notable_events_and_lists_tracked_earnings(self):
+        L = sample_latest()
+        L["calendar"] += [
+            {"date": "2026-12-17", "time_et": "08:30", "title": "Weekly jobless claims", "kind": "data", "importance": 1},
+            {"date": "2026-12-14", "time_et": None, "title": "Oracle earnings (ORCL)", "kind": "earnings", "importance": 2,
+             "when_text": "After the close", "est": False},
+            {"date": "2026-12-17", "time_et": None, "title": "Micron earnings (MU)", "kind": "earnings", "importance": 1,
+             "when_text": "After the close", "est": True},
+            {"date": "2027-01-08", "time_et": None, "title": "Later earnings (LATE)", "kind": "earnings", "importance": 2, "est": True},
+        ]
+        now = dt.datetime(2026, 12, 12, 14, 5, tzinfo=dt.timezone.utc)
+        page, _ = weekly.build_html(L, None, {}, None, now, dt.date(2026, 12, 12))
+        self.assertNotIn("Weekly jobless claims", page)          # minor events stay off the list
+        self.assertIn("After the close", page)                   # earnings show when in the day they come
+        self.assertIn("Earnings from the companies this report tracks:", page)
+        self.assertIn("Oracle earnings (ORCL) (Dec 14)", page)
+        self.assertIn("Micron earnings (MU) (Dec 17, estimated)", page)
+        self.assertNotIn("Later earnings", page)                 # beyond the nine days ahead
+        self.assertNotIn("(estimated date) (estimated date)", page)
+
     def test_index_keeps_one_entry_per_report(self):
         out = Path(tempfile.mkdtemp())
         try:

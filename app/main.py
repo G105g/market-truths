@@ -1,7 +1,8 @@
 """Market Truths for Windows: a native window around the same screens as the phone app.
 
 The program serves the bundled screens from a private local web server (127.0.0.1 only), runs the
-data engine itself every hour in the background, and keeps its data, cache and settings in
+data engine itself in the background (every minute by default while US markets are open, less often
+around the session and at night), and keeps its data, cache and settings in
 %LOCALAPPDATA%\\MarketTruths. No AI, no accounts, no telemetry.
 """
 from __future__ import annotations
@@ -28,14 +29,15 @@ else:
     BUNDLE = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(BUNDLE))
 
-from engine import __version__, build as engine_build, config  # noqa: E402
+from engine import __version__, build as engine_build, config, pace  # noqa: E402
+from engine.util import utcnow  # noqa: E402
 
 SITE = BUNDLE / "site"
 HOME = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "MarketTruths"
 DATA = HOME / "data"
 CACHE = HOME / "cache"
 SETTINGS = HOME / "settings.json"
-DEFAULTS = {"refresh_minutes": 60, "sec_contact": ""}
+DEFAULTS = {"refresh_every": pace.DEFAULT, "sec_contact": ""}  # refresh_every: minutes while US markets are open
 
 log = logging.getLogger("market-truths")
 
@@ -123,37 +125,67 @@ def start_server() -> ThreadingHTTPServer:
 
 # ---------------------------------------------------------------- data refresh
 
+def pace_now() -> float:
+    """Minutes between refreshes right now, from the reader's choice and the time of day (see engine/pace.py)."""
+    return pace.program_every(load_settings().get("refresh_every") or pace.DEFAULT, utcnow())
+
+
 class Refresher:
+    """Runs the data engine in the background. Each run fetches only what is due: prices and yields every
+    time, news every few minutes, official data around its release times; the rest comes from the cache."""
+
+    GAP = 10  # seconds of rest between the end of one run and the start of the next, whatever the pace
+
     def __init__(self):
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.last = None
+        self.started = None  # wall-clock start of the last run (survives sleep and hibernation)
+        self.finished = 0.0
 
-    def run_once(self) -> dict:
+    def due(self, every: float) -> bool:
+        now = time.time()
+        if self.started is None:  # first run: go at once unless the saved data is newer than the pace
+            try:
+                age = now - (DATA / "latest.json").stat().st_mtime
+            except OSError:
+                return True
+            return not -60 <= age < every * 60 - 3  # a file written a moment ago can be stamped a hair ahead of the clock
+        since = now - self.started
+        return (since < 0 or since >= every * 60 - 3) and now - self.finished >= self.GAP
+
+    def run_once(self, only_if_due: bool = False) -> dict | None:
         with self.lock:
             s = load_settings()
-            t0 = time.time()
+            choice, now = s.get("refresh_every") or pace.DEFAULT, utcnow()
+            every = pace.program_every(choice, now)
+            if only_if_due and not self.due(every):
+                return None
+            self.started = t0 = time.time()
             try:
-                summary = engine_build.build(str(DATA), str(CACHE), (s.get("sec_contact") or "").strip() or None, False, log=log.info)
+                summary = engine_build.build(str(DATA), str(CACHE), (s.get("sec_contact") or "").strip() or None, False,
+                                             log=lambda m: None, pace_min=every, runner="program",
+                                             next_min=pace.program_next(choice, now))
                 self.last = {"ok": True, "at": time.time(), "seconds": round(time.time() - t0, 1),
-                             "sources_failed": summary.get("sources_failed", 0)}
+                             "sources_failed": summary.get("sources_failed", 0), "pace_min": every}
+                if summary.get("sources_failed") or summary.get("checks_failed"):
+                    log.info("refresh with problems: %s", json.dumps(summary, default=str))
+                else:
+                    log.info("refreshed in %.1fs (pace %g min; wrote %s)", time.time() - t0, every, ", ".join(summary.get("written", [])))
             except Exception as e:  # noqa: BLE001 - the window must keep working on a bad run
                 log.exception("build failed")
                 self.last = {"ok": False, "at": time.time(), "error": f"{type(e).__name__}: {e}"}
+            self.finished = time.time()
             return self.last
 
     def loop(self):
         time.sleep(3)  # let the window paint first
         while True:
-            age_min = None
             try:
-                age_min = (time.time() - (DATA / "latest.json").stat().st_mtime) / 60
-            except OSError:
-                pass
-            every = max(15, int(load_settings().get("refresh_minutes") or 60))
-            if age_min is None or age_min >= every - 1:
-                self.run_once()
-            self.wake.wait(timeout=60)
+                self.run_once(only_if_due=True)
+            except Exception:  # noqa: BLE001 - keep the loop alive whatever happens
+                log.exception("refresh loop")
+            self.wake.wait(timeout=5)
             self.wake.clear()
 
 
@@ -168,13 +200,20 @@ class Api:
         return self._r.run_once()
 
     def get_settings(self):
-        return load_settings()
+        s = load_settings()
+        return {"refresh_every": s.get("refresh_every"), "sec_contact": s.get("sec_contact", ""),
+                "choices": list(pace.CHOICES), "every_now": pace_now(), "phase": pace.phase(utcnow())}
 
     def set_settings(self, values):
         s = load_settings()
+        s.pop("refresh_minutes", None)  # version 1.0 setting (every 15 to 240 minutes), replaced by refresh_every
         if isinstance(values, dict):
-            if "refresh_minutes" in values:
-                s["refresh_minutes"] = max(15, min(24 * 60, int(values["refresh_minutes"])))
+            if "refresh_every" in values:
+                try:
+                    v = float(values["refresh_every"])
+                    s["refresh_every"] = int(v) if v in pace.CHOICES else int(min(60, max(1, round(v))))
+                except (TypeError, ValueError, OverflowError):  # not a number, NaN or infinity
+                    s["refresh_every"] = pace.DEFAULT
             if "sec_contact" in values:
                 s["sec_contact"] = str(values["sec_contact"])[:120]
         save_settings(s)

@@ -195,10 +195,12 @@ def summarize(outs: list[dict]) -> dict | None:
     if not n:
         return None
     up = sum(1 for o in outs if o["ret"] > 0)
+    down = sum(1 for o in outs if o["ret"] < 0)
     lo, hi = wilson(up, n)
     bear_base = [o for o in outs if o["dd0"] > -20]
     return {
-        "n": n, "p_up": _share(up, n), "p_up_lo": _r(lo * 100), "p_up_hi": _r(hi * 100),
+        "n": n, "n_up": up, "n_down": down, "p_up": _share(up, n), "p_down": _share(down, n),
+        "p_up_lo": _r(lo * 100), "p_up_hi": _r(hi * 100),
         "median": _r(quantile([o["ret"] for o in outs], 0.5)),
         "q25": _r(quantile([o["ret"] for o in outs], 0.25)), "q75": _r(quantile([o["ret"] for o in outs], 0.75)),
         "p_drop5": _share(sum(1 for o in outs if o["lo"] <= -5), n),
@@ -219,7 +221,8 @@ def calendar_stats(moves: list[tuple]) -> dict | None:
     if not n:
         return None
     up = sum(1 for r, _ in moves if r > 0)
-    return {"n": n, "up": up, "p_up": _share(up, n), "avg": _r(sum(r for r, _ in moves) / n),
+    down = sum(1 for r, _ in moves if r < 0)
+    return {"n": n, "up": up, "down": down, "p_up": _share(up, n), "p_down": _share(down, n), "avg": _r(sum(r for r, _ in moves) / n),
             "median": _r(quantile([r for r, _ in moves], 0.5)),
             "p_dip5": _share(sum(1 for _, dip in moves if dip <= -5), n)}
 
@@ -232,7 +235,8 @@ def lean(p: float | None) -> str:
 
 # ---------------------------------------------------------------- main
 
-def compute(history: dict | None, spx_recent: dict | None, fred_rows: dict, today: dt.date, built: str) -> dict | None:
+def compute(history: dict | None, spx_recent: dict | None, fred_rows: dict, today: dt.date, built: str,
+            ixic_recent: dict | None = None) -> dict | None:
     """history: sources.load_history(); spx_recent: the S&P 500 entry from market_stats (has today's price)."""
     if not history or not history.get("spx"):
         return None
@@ -327,9 +331,10 @@ def compute(history: dict | None, spx_recent: dict | None, fred_rows: dict, toda
         mo = int(m[5:7])
         hs, ms = calendar_stats(hist_moves[mo]), calendar_stats(match_moves[mo])
         p = None if not hs or not ms else round((hs["p_up"] + ms["p_up"]) / 2, 1)
+        pd = None if not hs or not ms else round((hs["p_down"] + ms["p_down"]) / 2, 1)
         dip = None if not hs or not ms else round((hs["p_dip5"] + ms["p_dip5"]) / 2, 1)
-        cell = {"month": m, "label": mlabel(m), "short": MON[mo - 1], "hist": hs, "match": ms, "p_up": p, "p_dip5": dip,
-                "lean": lean(p)}
+        cell = {"month": m, "label": mlabel(m), "short": MON[mo - 1], "hist": hs, "match": ms, "p_up": p, "p_down": pd,
+                "p_dip5": dip, "lean": lean(p)}
         if j == 0:
             cell["rest_from"] = today.isoformat()
             cell["mtd"] = _r((D.c[n_now] / D.c[D.me[last_k]] - 1) * 100)
@@ -349,13 +354,47 @@ def compute(history: dict | None, spx_recent: dict | None, fred_rows: dict, toda
         o12 = D.outcome(k, 12)
         matches.append({"month": D.months[k], "label": mlabel(D.months[k]), "distance": round(dd, 2),
                         "measures": {x: _r(f[x], 2) for x in keys},
-                        "r3": _r(D.outcome(k, 3)["ret"]), "r6": _r(D.outcome(k, 6)["ret"]), "r12": _r(o12["ret"]),
-                        "dip12": _r(o12["lo"]), "high12": o12["high"], "bear12": o12["bear"]})
+                        "r1": _r(D.outcome(k, 1)["ret"]), "r3": _r(D.outcome(k, 3)["ret"]), "r6": _r(D.outcome(k, 6)["ret"]),
+                        "r12": _r(o12["ret"]), "dip12": _r(o12["lo"]), "rally12": _r(o12["up"]),
+                        "high12": o12["high"], "bear12": o12["bear"]})
+
+    # ---- both sides of the coin: the same facts, counted for the matches that went each way
+    def side(sign: int) -> dict:
+        went = [x for x in matches if x["r12"] is not None and (x["r12"] < 0 if sign < 0 else x["r12"] > 0)]
+        ext = min if sign < 0 else max
+        pick = ext(matches, key=lambda x: x["r12"]) if matches else None
+        return {"n": len(went), "of": len(matches),
+                "median12": _r(quantile([x["r12"] for x in went], 0.5)),
+                "dip_median": _r(quantile([x["dip12"] for x in went], 0.5)),
+                "rally_median": _r(quantile([x["rally12"] for x in went], 0.5)),
+                "months": [x["label"] for x in sorted(went, key=lambda x: x["month"])],
+                "extreme": {"label": pick["label"], "r12": pick["r12"]} if pick else None}
+    sides = {"bear": side(-1), "bull": side(1)}
+
+    # ---- narratives: the market's stories as fixed rules, tested on every month since 1928
+    from . import narratives as NV
+    nas = {d: c for d, c in history.get("ixic") or []}
+    for d, c in (ixic_recent or {}).get("_series") or []:
+        nas[d] = c
+    X = NV.Data(history.get("fred") or {}, history.get("shiller") or [], fred_rows,
+                sorted([d, c] for d, c in nas.items() if d <= today.isoformat()))
+    every_by_h = {w["months"]: w["all"] for w in windows}
+    mk_now = {"dd": now["dd"], "mom12": now["mom12"], "day": D.d[n_now]}
+    stories = NV.compute(D, X, lambda k: D.market(D.me[k], D.me[k - 12] if k >= 12 else None), last_k, every_by_h,
+                         NV.now_readings(X, mk_now, today))
+    all36 = NV.summarize([D.outcome(k, 36) for k in range(0, last_k - 36 + 1)])
+    for sgn, key in ((-1, "bear"), (1, "bull")):
+        lean_key = "against" if sgn < 0 else "for"
+        sides[key]["narratives"] = [{"key": x["key"], "h": [int(hh) for hh, ln in (x.get("leans") or {}).items() if ln == lean_key]}
+                                    for x in stories if (x.get("now") or {}).get("on")
+                                    and any(ln == lean_key for ln in (x.get("leans") or {}).values())]
 
     return {
         "built": built, "index": "S&P 500", "first_day": D.d[0], "last_day": D.d[n_now],
         "price": _r(D.c[n_now], 2), "record": _r(D.hi[n_now], 2), "record_day": D.d[D.c.index(D.hi[n_now])],
         "pool": {"from": D.months[pool[0][0]], "to": D.months[pool[-1][0]], "months": len(pool)},
         "k": len(picked), "sep_months": SEP, "now": now_rows, "windows": windows, "fan": fan, "radar": radar,
-        "matches": matches, "years_of_months": len(hist_moves[1]),
+        "matches": matches, "years_of_months": len(hist_moves[1]), "sides": sides, "narratives": stories,
+        "all36": {x: all36[x] for x in ("n", "p_up", "p_down", "median", "p_drop10", "p_bear")} if all36 else None,
+        "lean_pts": NV.LEAN_PTS,
     }

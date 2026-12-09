@@ -3,8 +3,8 @@
 The market's headwinds in one place, from public data, scored by fixed rules. **No AI writes anything in the app or its reports.**
 Not investment advice.
 
-- **Phone app:** <https://g105g.github.io/market-truths/>. Open it, then choose *Add to Home Screen*. It refreshes in the cloud every hour on weekdays.
-- **Windows program:** download the installer or the portable ZIP from [Releases](https://github.com/G105g/market-truths/releases/latest). It fetches its own data every hour while open.
+- **Phone app:** <https://g105g.github.io/market-truths/>. Open it, then choose *Add to Home Screen*. It refreshes in the cloud about every 5 minutes during the US market day (GitHub's shortest schedule) and hourly at other times.
+- **Windows program:** download the installer or the portable ZIP from [Releases](https://github.com/G105g/market-truths/releases/latest). While open it fetches its own data: new prices and yields every minute while US markets are open (adjustable in Settings), less often around the session and at night.
 
 ## What it covers
 
@@ -28,7 +28,7 @@ Every number shows its source and date. A source that fails keeps its last good 
 
 - `engine/` is a Python standard-library program: fetch, validate, calculate, write `site/data/*.json`.
 - `site/` is the app (plain HTML, CSS and JavaScript, no outside scripts). The phone app and the Windows program show the same pages.
-- `.github/workflows/refresh.yml` rebuilds the data and republishes the site hourly; `weekly.yml` writes the Week in Review on Saturdays.
+- `.github/workflows/refresh.yml` rebuilds the data and republishes the site every 5 minutes in market hours and hourly otherwise (`engine/pace.py` mirrors its schedule); `weekly.yml` writes the Week in Review on Saturdays.
 - `app/main.py` is the Windows program: a native window (WebView2) around a private local web server.
 - *Odds from history* compares today with every month-end since 1955 on seven fixed measures and counts what the S&P 500 did next.
   It is a count of past cases, not a forecast.

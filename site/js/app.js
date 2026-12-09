@@ -7,12 +7,12 @@
 
   const NAV = [
     { id: 'overview', label: 'Overview', icon: 'home', pages: [['overview', 'Overview']] },
-    { id: 'economy', label: 'Economy', icon: 'bank', pages: [['fed', 'Fed and rates'], ['inflation', 'Inflation'], ['jobs', 'Jobs and growth'], ['credit', 'Credit and banks']] },
-    { id: 'markets', label: 'Markets', icon: 'chart', pages: [['odds', 'Odds and month radar'], ['ai', 'AI ecosystem'], ['memory', 'Memory and chips'], ['sentiment', 'Sentiment'], ['lens', '100-year lens']] },
-    { id: 'news', label: 'News', icon: 'news', pages: [['news', 'News'], ['calendar', 'Calendar']] },
+    { id: 'economy', label: 'Economy', icon: 'bank', pages: [['fed', 'Fed and rates'], ['yields', 'Treasury yields'], ['inflation', 'Inflation'], ['jobs', 'Jobs and growth'], ['credit', 'Credit and banks']] },
+    { id: 'markets', label: 'Markets', icon: 'chart', pages: [['odds', 'Odds and month radar'], ['ai', 'AI ecosystem'], ['memory', 'Memory and chips'], ['sentiment', 'Sentiment'], ['lens', '150-year lens']] },
+    { id: 'news', label: 'News', icon: 'news', pages: [['news', 'News'], ['calendar', 'Calendar'], ['earnings', 'Earnings']] },
     { id: 'more', label: 'More', icon: 'more', pages: [['reports', 'Weekly reports'], ['sources', 'Sources and method'], ['about', 'Install and share']] },
   ];
-  const PAGE_PILLAR = { fed: ['fed'], inflation: ['inflation', 'energy'], jobs: ['jobs'], credit: ['credit', 'banks'], ai: ['ai'], memory: ['semis'], sentiment: ['volatility'], lens: ['valuation'] };
+  const PAGE_PILLAR = { fed: ['fed'], yields: ['fed'], inflation: ['inflation', 'energy'], jobs: ['jobs'], credit: ['credit', 'banks'], ai: ['ai'], memory: ['semis'], sentiment: ['volatility'], lens: ['valuation'] };
   const ICONS = {
     home: 'M3 10.5 12 3l9 7.5M5 9v11h5v-6h4v6h5V9',
     bank: 'M3 9.5 12 4l9 5.5M5 10v8M9.5 10v8M14.5 10v8M19 10v8M3 20.5h18',
@@ -90,14 +90,25 @@
   }
   app.lastIn = {};
 
+  // How late new data may be before the dot turns amber: the program checks its own clock; GitHub often
+  // starts scheduled runs some minutes late, so the cloud copy (phone app) gets more room.
+  const paceText = (m) => m <= 1 ? 'every minute' : m < 60 ? `every ${Math.round(m)} minutes` : m === 60 ? 'every hour' : `every ${Math.round(m / 60)} hours`;
   function drawStatus() {
     const d = MT.state.latest;
     if (!d) return;
     MT.clear(els.status);
-    const ageMin = (Date.now() - Date.parse(d.meta.built)) / 60000;
-    const failed = d.health.failed > 0 || d.health.checks.some((c) => !c.ok);
-    const cls = ageMin > 8 * 60 ? 'bad' : (ageMin > 150 || failed) ? 'warn' : '';
-    const why = ageMin > 8 * 60 ? 'Data is more than 8 hours old' : failed ? 'Some sources or checks failed; see Sources' : 'Data is current';
+    const m = d.meta;
+    const ageMin = (Date.now() - Date.parse(m.built)) / 60000;
+    const next = m.next_min || m.pace_min || 60;
+    const late = !MT.embedded && ageMin > next + (m.runner === 'program' ? 5 : m.runner === 'cloud' ? 40 : 20);
+    const down = (d.health.sources || []).filter((s) => !s.ok).map((s) => s.source);
+    const badChecks = (d.health.checks || []).filter((c) => !c.ok).map((c) => c.check);
+    const cls = ageMin > 8 * 60 ? 'bad' : (late || down.length || badChecks.length) ? 'warn' : '';
+    const why = ageMin > 8 * 60 ? 'Data is more than 8 hours old'
+      : late ? `No new data since ${fmt.et(m.built)}; the next update was due about ${Math.round(next)} min after it`
+      : down.length ? `Not answering, so the last good copy is shown: ${down.join(', ')}. See Sources.`
+      : badChecks.length ? `Cross-check failed: ${badChecks.join('; ')}. See Sources.`
+      : MT.embedded ? 'Saved copy' : `Data is current; the next update is due about ${Math.round(next)} min after this one`;
     els.status.append(h('span', { class: 'dot ' + cls, title: why, 'aria-hidden': 'true' }),
       h('span', null, (MT.embedded ? 'Snapshot ' : 'Updated ') + fmt.et(d.meta.built)),
       h('span', { class: 'when-long' }, ` · ${fmt.ago(d.meta.built)}`),
@@ -105,7 +116,7 @@
   }
 
   /* ------------------------------------------------------------ routing */
-  async function route(keepScroll) {
+  async function route(keepScroll, quiet) {
     const name = (location.hash.replace(/^#\/?/, '').split('?')[0]) || 'overview';
     const page = MT.pages[name] ? name : 'overview';
     const changed = page !== current;
@@ -114,16 +125,22 @@
     app.lastIn[groupOf(page).id] = page;
     drawNav();
     document.title = page === 'overview' ? 'Market Truths' : `${titleOf(page)} · Market Truths`;
-    els.page.classList.add('fading');
+    if (!quiet) els.page.classList.add('fading');
     const frag = h('div');
+    const used = MT.needed = new Set();
     try {
       await MT.pages[page](frag);
+      inUse = used;
     } catch (e) {
       console.error(e);
+      if (quiet) return; // keep the page on screen; the next update tries again
       MT.clear(frag).append(errorView('This page could not load.', e));
     }
     if (current !== page) return; // the reader moved on while this was loading
+    if (quiet && busy()) { app.quietRender(); return; } // the reader started using the page meanwhile: wait
+    const keep = quiet ? viewState() : null;
     els.page.replaceChildren(...frag.childNodes);
+    if (keep) restoreView(keep);
     els.page.classList.remove('fading');
     if (changed && !keepScroll) {
       window.scrollTo(0, 0);
@@ -147,16 +164,66 @@
   async function loadLatest(bust) {
     MT.state.latest = await MT.load('latest', { bust: bust || String(Math.floor(Date.now() / 60000)) });
   }
+
+  // New data arrives quietly: the page is redrawn in place once the reader pauses (no click, key, scroll or
+  // pointer movement for a few seconds, no menu or text box in use), keeping the scroll position, open
+  // sections and sideways-scrolled tables. Only files whose fingerprint changed are fetched again.
+  const DATASETS = ['charts_macro', 'charts_markets', 'news', 'odds', 'yields', 'lens'];
+  let inUse = new Set(); // files the page on screen asked for
+  let lastInput = 0, pointerIsDown = false, quietTimer = null, quietPending = false;
+  const touched = () => { lastInput = Date.now(); };
+  for (const ev of ['pointermove', 'wheel', 'keydown', 'touchstart', 'scroll', 'input', 'focusin']) document.addEventListener(ev, touched, { capture: true, passive: true });
+  document.addEventListener('pointerdown', () => { pointerIsDown = true; touched(); }, { capture: true, passive: true });
+  for (const ev of ['pointerup', 'pointercancel']) document.addEventListener(ev, () => { pointerIsDown = false; touched(); }, { capture: true, passive: true });
+  function busy() {
+    if (pointerIsDown || Date.now() - lastInput < 4000 || document.hidden) return true;
+    if (document.querySelector('dialog[open]')) return true;
+    const a = document.activeElement;
+    return !!(a && els.page.contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName));
+  }
+  function viewState() {
+    return { open: [...els.page.querySelectorAll('details')].map((d) => [d.open, d.querySelector('summary')?.textContent || '']),
+      sx: [...els.page.querySelectorAll('.tbl-wrap, .chips, .seg.scroll, details.data .tbl-wrap')].map((e) => [e.scrollLeft, e.scrollTop]) };
+  }
+  function restoreView(v) {
+    const dets = [...els.page.querySelectorAll('details')];
+    if (dets.length === v.open.length) dets.forEach((d, i) => { if (v.open[i][0]) d.open = true; });
+    else { const want = new Set(v.open.filter((x) => x[0]).map((x) => x[1])); dets.forEach((d) => { if (want.has(d.querySelector('summary')?.textContent || '')) d.open = true; }); }
+    const sx = [...els.page.querySelectorAll('.tbl-wrap, .chips, .seg.scroll, details.data .tbl-wrap')];
+    if (sx.length === v.sx.length) sx.forEach((e, i) => { e.scrollLeft = v.sx[i][0]; e.scrollTop = v.sx[i][1]; });
+  }
+  app.quietRender = function () {
+    quietPending = true;
+    if (quietTimer) return;
+    const attempt = () => {
+      quietTimer = null;
+      if (!quietPending) return;
+      if (busy()) { quietTimer = setTimeout(attempt, 1500); return; }
+      quietPending = false;
+      const y = window.scrollY;
+      route(true, true).then(() => { if (Math.abs(window.scrollY - y) > 1) window.scrollTo(0, y); });
+    };
+    attempt();
+  };
+
   app.checkNow = async function (manual) {
     if (MT.embedded) return;
     try {
       const v = await MT.load('version', { bust: String(Date.now()) });
       if (v.built !== MT.state.latest?.meta?.built) {
+        const before = MT.state.latest?.meta?.files;
         await loadLatest(v.built);
-        MT.state.charts_macro = MT.state.charts_markets = MT.state.news = MT.state.odds = null;
+        const after = MT.state.latest?.meta?.files;
+        const changed = DATASETS.filter((n) => MT.state[n] && (!before || !after || before[n] !== after[n]));
+        // Files the page on screen uses are fetched now and swapped in whole, so the page never sees a gap;
+        // the others are dropped and fetched again only when a page needs them.
+        const fresh = {};
+        await Promise.all(changed.filter((n) => inUse.has(n)).map((n) => MT.load(n, { bust: after?.[n] || v.built })
+          .then((x) => { fresh[n] = x; }, () => {})));
+        for (const n of changed) MT.state[n] = fresh[n] || null;
         drawStatus();
-        app.rerender();
-        MT.toast(`New data: ${fmt.et(v.built)}`);
+        app.quietRender();
+        if (manual) MT.toast(`New data: ${fmt.et(v.built)}`);
       } else if (manual) {
         MT.toast(`Up to date (built ${fmt.et(v.built)}, ${fmt.ago(v.built)})`);
       }
@@ -171,11 +238,11 @@
     MT.toast('Building the snapshot…');
     try {
       await MT.need('charts_macro', 'charts_markets', 'news');
-      try { await MT.need('odds'); } catch (e) { /* snapshot without the odds page */ }
+      for (const n of ['odds', 'lens', 'yields']) { try { await MT.need(n); } catch (e) { /* snapshot without that page */ } }
       const files = ['css/app.css', 'js/core.js', 'js/charts.js', 'js/pages.js', 'js/app.js'];
       const [css, ...js] = await Promise.all(files.map((f) => fetch(f, { cache: 'no-cache' }).then((r) => { if (!r.ok) throw new Error(f); return r.text(); })));
       const S = MT.state;
-      const data = { latest: S.latest, charts_macro: S.charts_macro, charts_markets: S.charts_markets, news: S.news, odds: S.odds };
+      const data = { latest: S.latest, charts_macro: S.charts_macro, charts_markets: S.charts_markets, news: S.news, odds: S.odds, lens: S.lens, yields: S.yields };
       const json = JSON.stringify(data).replace(/</g, '\\u003c').replace(new RegExp('[\\u2028\\u2029]', 'g'), (c) => (c.charCodeAt(0) === 0x2028 ? '\\u2028' : '\\u2029'));
       const safe = (s) => s.replace(/<\/script/gi, '<\\/script');
       const stamp = `${S.latest.meta.today_et} ${fmt.et(S.latest.meta.built)}`;
@@ -217,17 +284,19 @@
     if (!api) return;
     const s = await api.get_settings();
     const contact = h('input', { class: 'search', type: 'text', value: s.sec_contact || '', placeholder: 'Your name or email (optional)', 'aria-label': 'SEC contact' });
-    const every = h('select', { class: 'search', 'aria-label': 'Refresh interval' },
-      [30, 60, 120, 240].map((m) => h('option', { value: String(m), selected: m === s.refresh_minutes ? true : null }, `Every ${m} minutes`)));
+    const every = h('select', { class: 'search', 'aria-label': 'Refresh pace while US markets are open' },
+      (s.choices || [1, 2, 5, 15, 30, 60]).map((m) => h('option', { value: String(m), selected: m === Number(s.refresh_every) ? true : null },
+        (m === 1 ? 'Every minute' : `Every ${m} minutes`) + (m === 1 ? ' (recommended)' : ''))));
     const dlg = h('dialog', { class: 'card', style: { maxWidth: '520px', border: '1px solid var(--border)' } },
       h('h2', null, 'Settings'),
-      h('p', { class: 'small' }, 'Refresh'), every,
+      h('p', { class: 'small' }, 'Refresh while US stock markets are open (9:30 a.m. to 4 p.m. ET)'), every,
+      h('p', { class: 'small muted', style: { marginTop: '6px' } }, 'Each refresh fetches new prices and Treasury yields. News is fetched about every 4 minutes and official data around its release times. Outside market hours the program refreshes at most every 5 minutes on weekdays from 4 a.m. to 8 p.m. ET and every 15 minutes at night, at weekends and on market holidays' + (s.every_now ? ` (right now: ${paceText(s.every_now)}).` : '.')),
       h('p', { class: 'small', style: { marginTop: '14px' } }, 'SEC filings watch: EDGAR asks automated readers for a contact. It is sent only to sec.gov, in the request header, and stored only on this PC. Leave blank to keep the filings watch off.'),
       contact,
       h('div', { style: { display: 'flex', gap: '8px', marginTop: '16px', justifyContent: 'flex-end' } },
         h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, 'Cancel'),
         h('button', { class: 'btn primary', type: 'button', onclick: async () => {
-          await api.set_settings({ sec_contact: contact.value.trim(), refresh_minutes: Number(every.value) });
+          await api.set_settings({ sec_contact: contact.value.trim(), refresh_every: Number(every.value) });
           dlg.close(); MT.toast('Settings saved');
         } }, 'Save')));
     document.body.append(dlg);
@@ -260,9 +329,11 @@
     drawStatus();
     window.addEventListener('hashchange', () => route(false));
     await route(false);
-    setInterval(drawStatus, 60000);
+    setInterval(drawStatus, 20000);
     if (!MT.embedded) {
-      setInterval(() => app.checkNow(false), 5 * 60000);
+      // The program writes new data to this PC as often as every minute; the website gets it from GitHub about every
+      // 5 minutes while markets are open. A check costs one tiny file (version.json).
+      setInterval(() => { if (!document.hidden) app.checkNow(false); }, MT.isProgram ? 15000 : 60000);
       document.addEventListener('visibilitychange', () => { if (!document.hidden) app.checkNow(false); });
     }
     if (MT.isProgram) {

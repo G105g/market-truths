@@ -20,8 +20,11 @@ program is not code-signed. Click "More info", then "Run anyway".
 
 WHAT IT DOES
 ------------
-- Opens with the last data it has, then refreshes every hour while it is open.
-  Change the interval under About > Settings.
+- Opens with the last data it has, then refreshes while it is open: new prices and
+  Treasury yields every minute while US markets are open (Settings offers 1 to 60
+  minutes), at most every 5 minutes on weekdays from 4 a.m. to 8 p.m. ET, and every
+  15 minutes at night, at weekends and on market holidays.
+  Change the pace under More > Install and share > Settings.
 - Reads only public sources: FRED (St. Louis Fed), the Federal Reserve, the
   New York Fed, the U.S. Treasury, the FDIC, the CFTC, Cboe, BEA, Yahoo Finance
   prices and about 40 news feeds. The Sources page shows each one and whether
@@ -41,7 +44,8 @@ NEEDS
 ON A PHONE
 ----------
 Open https://g105g.github.io/market-truths/ and choose "Add to Home Screen".
-That version updates itself in the cloud every hour on weekdays.
+That version updates itself in the cloud about every 5 minutes during the US market
+day (the shortest step GitHub allows) and hourly at other times.
 
 
 REMOVE IT
