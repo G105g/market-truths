@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import statistics
 import unittest
 
 from engine import lens
@@ -119,8 +120,9 @@ class EqGdpPeakTests(unittest.TestCase):
         self.assertAlmostEqual(first["spx_drop"], expect, places=1)
         last = self.out["peaks"][-1]
         self.assertAlmostEqual(last["spx_drop"], -32.5, places=1)  # cut short by the climb to the record
-        drops = sorted(p["spx_drop"] for p in self.out["peaks"])
-        self.assertEqual(self.out["median_drop"], drops[len(drops) // 2])
+        drops = [p["spx_drop"] for p in self.out["peaks"]]
+        self.assertEqual(self.out["median_drop"], round(statistics.median(drops), 1))
+        self.assertEqual(len(drops) % 2, 0)  # an even count: the median is the average of the two middle drops
 
     def test_today_is_a_record(self):
         o = self.out

@@ -16,7 +16,7 @@ import datetime as dt
 import math
 
 from . import config
-from .odds import madd, mlabel
+from .odds import madd, mlabel, quantile
 
 MEASURES = [  # key, label, unit, decimals
     ("cape", "Price to 10-year average earnings (CAPE)", "x", 1),
@@ -203,7 +203,8 @@ def eqgdp_peaks(fred_rows: dict, spx: list) -> dict | None:
     last = rows[-1]
     return {"peaks": peaks, "now": round(last[1]), "now_label": qlab(last[0]), "record": round(max(r[1] for r in rows)),
             "is_record": last[1] >= max(r[1] for r in rows),
-            "median_drop": sorted(p["spx_drop"] for p in peaks)[len(peaks) // 2] if peaks else None}
+            # the usual median: with an even count, the average of the two middle drops (not the milder of them)
+            "median_drop": round(quantile([p["spx_drop"] for p in peaks], 0.5), 1) if peaks else None}
 
 
 def compute(history: dict | None, spx_recent: dict | None, fred_rows: dict, today: dt.date, built: str) -> dict | None:
