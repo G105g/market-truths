@@ -36,6 +36,7 @@ jobs:
       - name: Build data
         env:
           MT_SEC_CONTACT: ${{ secrets.SEC_CONTACT }}
+          MT_FRED_KEY: ${{ secrets.FRED_API_KEY }}
         run: python -m engine.build --out site/data --cache cache
 
       - name: Save engine cache

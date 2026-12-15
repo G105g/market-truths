@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 import shutil
 import tempfile
 import unittest
@@ -12,7 +13,7 @@ from unittest import mock
 from pathlib import Path
 
 from engine import build, compute as C, events, newsproc, scoreboard, sources
-from engine.util import Cache, Health, et_offset, et_to_utc, iso, utcnow
+from engine.util import Cache, FetchError, Health, et_offset, et_to_utc, iso, utcnow
 
 UTC = dt.timezone.utc
 
@@ -159,6 +160,42 @@ class ParserTests(unittest.TestCase):
     def test_fred_csv_skips_missing(self):
         txt = "observation_date,DGS10\n2026-12-01,5.01\n2026-12-02,.\n2026-12-03,5.08\n"
         self.assertEqual(sources.parse_fred_csv(txt), [["2026-12-01", 5.01], ["2026-12-03", 5.08]])
+
+    def test_fred_api_json_skips_missing(self):
+        d = {"observations": [{"date": "2026-12-01", "value": "5.01"}, {"date": "2026-12-02", "value": "."},
+                              {"date": "2026-12-03", "value": "5.08"}, {"value": "1"}]}
+        self.assertEqual(sources.parse_fred_api(d), [["2026-12-01", 5.01], ["2026-12-03", 5.08]])
+        self.assertEqual(sources.parse_fred_api({}), [])
+
+    def test_fred_rows_uses_the_api_only_with_a_key(self):
+        seen = []
+
+        def fake_text(url, **kw):
+            seen.append(("csv", url))
+            return "observation_date,DGS10\n2026-12-01,5.01\n"
+
+        def fake_json(url, **kw):
+            seen.append(("api", url))
+            return {"observations": [{"date": "2026-12-01", "value": "5.01"}]}
+        key = "0123456789abcdef0123456789abcdef"
+        with mock.patch.object(sources, "fetch_text", fake_text), mock.patch.object(sources, "fetch_json", fake_json):
+            with mock.patch.dict("os.environ", {}, clear=False):
+                os.environ.pop("MT_FRED_KEY", None)
+                self.assertEqual(sources.fred_rows("DGS10", "2016-01-01"), [["2026-12-01", 5.01]])
+            with mock.patch.dict("os.environ", {"MT_FRED_KEY": " " + key.upper() + " "}):
+                self.assertEqual(sources.fred_rows("DGS10", "2016-01-01"), [["2026-12-01", 5.01]])
+            with mock.patch.dict("os.environ", {"MT_FRED_KEY": "not-a-key"}):
+                with self.assertRaises(FetchError) as e:
+                    sources.fred_rows("DGS10")
+                self.assertNotIn("not-a-key", str(e.exception))   # the setting itself is never echoed
+        self.assertEqual(seen[0], ("csv", "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10&cosd=2016-01-01"))
+        kind, url = seen[1]
+        self.assertEqual(kind, "api")
+        self.assertTrue(url.startswith("https://api.stlouisfed.org/fred/series/observations?"))
+        self.assertIn("series_id=DGS10", url)
+        self.assertIn("api_key=" + key, url)
+        self.assertIn("observation_start=2016-01-01", url)
+        self.assertEqual(len(seen), 2)                                # a malformed key sends nothing
 
     def test_cboe_csv(self):
         txt = "DATE,OPEN,HIGH,LOW,CLOSE\n12/03/2026,20,22,19,21.5\n12/04/2026,21,23,20,21.67\n"

@@ -41,6 +41,11 @@ python -m engine.build --out site/data --cache cache
 python -m engine.weekly --data site/data --cache cache --out reports
 ```
 
+The cloud copy (GitHub Actions) reads FRED through FRED's API, because FRED's download page does not answer
+GitHub's servers. It needs a free FRED API key (https://fredaccount.stlouisfed.org/apikeys) saved as the repository
+secret `FRED_API_KEY`. The Windows program uses the download page and needs no key. The optional secret
+`SEC_CONTACT` (a contact line sent only to sec.gov) turns on the SEC filings check.
+
 Windows program (needs Python 3.12, `pip install -r requirements-app.txt` and Inno Setup 6):
 
 ```

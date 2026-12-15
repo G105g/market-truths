@@ -45,33 +45,10 @@ jobs:
         if: github.event_name != 'schedule'  # scheduled runs use code that was already tested when it was pushed
         run: python -m unittest discover -s tests -t .
 
-      - name: Time FRED downloads from GitHub's servers (one-time check)
-        continue-on-error: true
-        run: |
-          python - <<'PY'
-          import time, concurrent.futures as cf
-          from engine.util import fetch
-          def t(url, timeout=90):
-              t0 = time.time()
-              try:
-                  return f"{len(fetch(url, timeout=timeout, retries=0))} bytes in {time.time() - t0:.1f}s"
-              except Exception as e:
-                  return f"failed after {time.time() - t0:.1f}s: {e}"
-          base = "https://fred.stlouisfed.org/graph/fredgraph.csv?id="
-          print("short series:", t(base + "GNPCA"), flush=True)
-          print("daily since 2015:", t(base + "DGS10&cosd=2015-01-01"), flush=True)
-          print("monthly since 1947:", t(base + "CPIAUCSL&cosd=1947-01-01"), flush=True)
-          ids = ["UNRATE", "PAYEMS", "T10Y2Y", "BAMLH0A0HYM2", "NFCI", "WALCL"]
-          t0 = time.time()
-          with cf.ThreadPoolExecutor(3) as ex:
-              for sid, r in zip(ids, ex.map(lambda x: t(base + x + "&cosd=2015-01-01"), ids)):
-                  print("three at a time:", sid, r, flush=True)
-          print(f"six series, three at a time: {time.time() - t0:.1f}s", flush=True)
-          PY
-
       - name: Build data
         env:
           MT_SEC_CONTACT: ${{ secrets.SEC_CONTACT }}
+          MT_FRED_KEY: ${{ secrets.FRED_API_KEY }}  # FRED's download page does not answer GitHub's servers; its API does
         run: python -m engine.build --out site/data --cache cache --pace cloud
 
       - name: Save engine cache

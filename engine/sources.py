@@ -7,7 +7,10 @@ import email.utils
 import html
 import io
 import json
+import os
 import re
+import threading
+import time
 import urllib.parse
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -32,6 +35,56 @@ def parse_fred_csv(txt: str) -> list[list]:
     return rows
 
 
+FRED_API = "https://api.stlouisfed.org/fred/series/observations"
+FRED_CSV = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+FRED_API_GAP = 0.6  # seconds between API requests: about 100 a minute, under FRED's limit
+_FRED_API_LOCK = threading.Lock()
+_FRED_API_LAST = [0.0]
+
+
+def fred_key() -> str | None:
+    """A FRED API key from the MT_FRED_KEY setting (the cloud run's FRED_API_KEY secret), or None.
+    FRED's download page does not answer GitHub's servers, so the cloud reads FRED through FRED's own API,
+    which needs a free key; the Windows program uses the download page and needs none."""
+    k = (os.environ.get("MT_FRED_KEY") or "").strip().lower()
+    if not k:
+        return None
+    if not re.fullmatch(r"[a-z0-9]{32}", k):
+        raise FetchError("the FRED API key setting is not 32 letters and digits")
+    return k
+
+
+def parse_fred_api(d: dict) -> list[list]:
+    """Observations from FRED's API (series/observations, JSON) as [date, value] rows; "." marks a gap."""
+    rows = []
+    for o in (d or {}).get("observations", []):
+        v = str(o.get("value", "")).strip()
+        if not v or v == ".":
+            continue
+        try:
+            rows.append([str(o["date"]), float(v)])
+        except (KeyError, ValueError):
+            continue
+    return rows
+
+
+def fred_rows(sid: str, start: str | None = None) -> list[list]:
+    """One FRED series from start (all of it when None): through the API when a key is set, else the download page.
+    The key goes only to api.stlouisfed.org and is never written to logs or data."""
+    key = fred_key()
+    if key:
+        q = {"series_id": sid, "api_key": key, "file_type": "json"}
+        if start:
+            q["observation_start"] = start
+        with _FRED_API_LOCK:  # one request at a time, spaced out
+            wait = _FRED_API_LAST[0] + FRED_API_GAP - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            _FRED_API_LAST[0] = time.monotonic()
+        return parse_fred_api(fetch_json(f"{FRED_API}?{urllib.parse.urlencode(q)}", timeout=40))
+    return parse_fred_csv(fetch_text(f"{FRED_CSV}?id={sid}" + (f"&cosd={start}" if start else "")))
+
+
 def fred_ttl(now: dt.datetime) -> float:
     """Refresh often around 8:30-11:30 ET release windows on weekdays, otherwise every ~2 hours."""
     et = now + dt.timedelta(hours=et_offset(now))
@@ -50,10 +103,9 @@ def load_fred(cache: Cache, health: Health, force: bool = False) -> tuple[dict, 
 
     def one(s: config.Series):
         start = "1947-01-01" if s.long else start10
-        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={s.id}&cosd={start}"
 
         def get():
-            rows = parse_fred_csv(fetch_text(url))
+            rows = fred_rows(s.id, start)
             if not rows:
                 raise FetchError("empty series")
             return rows
@@ -201,7 +253,7 @@ def load_history(cache: Cache, health: Health, force: bool = False) -> dict:
     fred = {}
     for sid in HISTORY_FRED:
         def get(sid=sid):
-            rows = parse_fred_csv(fetch_text(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}&cosd=1919-01-01"))
+            rows = fred_rows(sid, "1919-01-01")
             if not rows:
                 raise FetchError("empty series")
             return rows

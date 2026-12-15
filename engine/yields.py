@@ -6,7 +6,7 @@ import datetime as dt
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
-from .util import Cache, FetchError, Health, fetch_json, fetch_text, iso, to_et, utcnow
+from .util import Cache, FetchError, Health, fetch_json, iso, to_et, utcnow
 
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 
@@ -448,16 +448,16 @@ def _daily_history(symbol: str) -> list[list]:
 
 
 def _fred_monthly(sid: str) -> list[list]:
-    from .sources import parse_fred_csv
-    rows = parse_fred_csv(fetch_text(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"))
+    from .sources import fred_rows  # local import: sources imports nothing from here
+    rows = fred_rows(sid)
     if len(rows) < 100:
         raise FetchError(f"only {len(rows)} rows")
     return rows
 
 
 def _fred_daily(sid: str, since: str) -> list[list]:
-    from .sources import parse_fred_csv  # local import: sources imports nothing from here
-    rows = parse_fred_csv(fetch_text(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}&cosd={since}"))
+    from .sources import fred_rows  # local import: sources imports nothing from here
+    rows = fred_rows(sid, since)
     if len(rows) < 1000:
         raise FetchError(f"only {len(rows)} rows")
     return rows
