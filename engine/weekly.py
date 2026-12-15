@@ -13,9 +13,11 @@ no bull or bear case. Every sentence is a fixed template filled in with numbers 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import html
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -25,6 +27,8 @@ from pathlib import Path
 
 from . import __version__, newsproc
 from .util import Cache, iso, parse_iso, to_et, utcnow
+
+log = logging.getLogger(__name__)
 
 MINUS = "\u2212"
 MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
@@ -487,6 +491,24 @@ def find_browser() -> str | None:
     return None
 
 
+@contextlib.contextmanager
+def plain_dll_search():
+    """In the Windows program, PyInstaller points the DLL search at its own folder, and a process started from it
+    inherits that; Edge must load its own and the system's DLLs, so the search goes back to normal while it starts."""
+    if not (sys.platform == "win32" and getattr(sys, "frozen", False)):
+        yield
+        return
+    import ctypes
+    k = ctypes.windll.kernel32
+    buf = ctypes.create_unicode_buffer(32768)
+    old = buf.value if k.GetDllDirectoryW(len(buf), buf) else None
+    k.SetDllDirectoryW(None)
+    try:
+        yield
+    finally:
+        k.SetDllDirectoryW(old)
+
+
 def print_pdf(html_path: Path, pdf_path: Path) -> bool:
     exe = find_browser()
     if not exe:
@@ -498,8 +520,15 @@ def print_pdf(html_path: Path, pdf_path: Path) -> bool:
             cmd.insert(1, "--no-sandbox")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console window from the Windows program
         try:
-            subprocess.run(cmd, check=True, timeout=180, capture_output=True, creationflags=flags)
-        except (OSError, subprocess.SubprocessError):
+            # stdin from DEVNULL: the windowed program has no console input to hand on
+            with plain_dll_search():
+                subprocess.run(cmd, check=True, timeout=180, stdin=subprocess.DEVNULL, capture_output=True, creationflags=flags)
+        except subprocess.CalledProcessError as e:
+            log.warning("PDF printing failed: %s exited with %s: %s", Path(exe).name, e.returncode,
+                        (e.stderr or b"")[-400:].decode("utf-8", "replace").strip())
+            return False
+        except (OSError, subprocess.SubprocessError) as e:
+            log.warning("PDF printing failed: %r", e)
             return False
     return pdf_path.exists() and pdf_path.stat().st_size > 2000
 
