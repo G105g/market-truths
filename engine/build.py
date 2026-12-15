@@ -678,6 +678,7 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
     summary = {"built": iso(now), "seconds": round(time.time() - t0, 1), "sizes": sizes, "written": ["latest"] + written,
                "pace_min": every,
                "sources_ok": latest["health"]["ok"], "sources_failed": latest["health"]["failed"],
+               "sources_down": {r["source"]: r["detail"] for r in latest["health"]["sources"] if not r["ok"]},
                "checks_failed": [c for c in latest["health"]["checks"] if not c["ok"]],
                "series": sum(1 for s in series.values() if not s.get("missing")), "markets": len(markets),
                "clusters": len(clusters), "headlines": len(arc), "snapshot_hours": len(list((cache.root / "snapshots").glob("*.json")))}

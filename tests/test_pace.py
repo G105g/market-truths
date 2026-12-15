@@ -137,6 +137,38 @@ class RestAfter429Tests(unittest.TestCase):
                 util.fetch("https://other.example.com/c")
             self.assertEqual(len(calls), 2)  # other sites are not affected
 
+    def test_a_site_that_stops_answering_is_skipped_for_a_while(self):
+        util._SILENT.clear()
+        self.addCleanup(util._SILENT.clear)
+        calls = []
+        answer = {"ok": False}
+
+        class Resp:
+            headers = {}
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b"x,y"
+
+        def urlopen(req, timeout):
+            calls.append(req.full_url)
+            if not answer["ok"]:
+                raise TimeoutError("timed out")
+            return Resp()
+        with mock.patch("urllib.request.urlopen", urlopen), mock.patch("time.sleep"):
+            with self.assertRaises(FetchError):
+                util.fetch("https://slow.example.com/a")              # three tries, three timeouts
+            self.assertEqual(len(calls), util.SILENT_AFTER)
+            with self.assertRaises(FetchError) as e:
+                util.fetch("https://slow.example.com/b")
+            self.assertIn("not answering", str(e.exception))
+            self.assertIn("timed out", str(e.exception))
+            self.assertEqual(len(calls), util.SILENT_AFTER)            # not asked again
+            answer["ok"] = True
+            self.assertEqual(util.fetch("https://fine.example.com/c"), b"x,y")   # other sites are not affected
+            with mock.patch("time.time", return_value=util.time.time() + util.SILENT_FOR + 1):
+                self.assertEqual(util.fetch("https://slow.example.com/d"), b"x,y")  # asked again later
+            self.assertEqual(util.fetch("https://slow.example.com/e"), b"x,y")      # and a success clears it
+
     def test_retry_after_limits(self):
         self.assertEqual(util._retry_after(None), 300)
         self.assertEqual(util._retry_after("5"), 60)

@@ -32,6 +32,11 @@ class FetchError(Exception):
 # fails at once, without touching the network, until the time it asked for (5 minutes when it gave none).
 _REST: dict[str, float] = {}
 _REST_LOCK = threading.Lock()
+# A site that stops answering (timeouts, refused connections) is not asked again for a while: after
+# SILENT_AFTER network failures in a row, its other requests fail at once with the last error, so one
+# unreachable site cannot hold a whole update for many minutes. A success clears it.
+SILENT_AFTER, SILENT_FOR = 3, 10 * 60
+_SILENT: dict[str, tuple[int, float, str]] = {}
 
 
 def _retry_after(value: str | None) -> float:
@@ -55,6 +60,10 @@ def fetch(url: str, *, timeout: float = 25, retries: int = 2, headers: dict | No
     left = resting(host)
     if left > 0:
         raise FetchError(f"HTTP 429 earlier: the site asked for fewer requests; resting it {max(1, round(left / 60))} more min")
+    with _REST_LOCK:
+        n, since, why = _SILENT.get(host, (0, 0.0, ""))
+    if n >= SILENT_AFTER and time.time() - since < SILENT_FOR:
+        raise FetchError(f"not answering ({why}); skipped for now")
     hdr = {"User-Agent": UA, "Accept-Encoding": "gzip"}  # FRED stalls on "gzip, deflate"
     if headers:
         hdr.update(headers)
@@ -69,6 +78,8 @@ def fetch(url: str, *, timeout: float = 25, retries: int = 2, headers: dict | No
                     body = gzip.decompress(body)
                 elif enc == "deflate":
                     body = zlib.decompress(body)
+                with _REST_LOCK:
+                    _SILENT.pop(host, None)
                 return body
         except urllib.error.HTTPError as e:
             last = FetchError(f"HTTP {e.code}")
@@ -82,6 +93,11 @@ def fetch(url: str, *, timeout: float = 25, retries: int = 2, headers: dict | No
                 break
         except Exception as e:  # noqa: BLE001 - network errors vary by platform
             last = FetchError(f"{type(e).__name__}: {str(e)[:120]}")
+            with _REST_LOCK:
+                n, _since, _why = _SILENT.get(host, (0, 0.0, ""))
+                _SILENT[host] = (n + 1, time.time(), str(last))
+                if n + 1 >= SILENT_AFTER:
+                    break
         if attempt < retries:
             time.sleep(1.5 * (attempt + 1))
     raise last
