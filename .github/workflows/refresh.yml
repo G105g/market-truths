@@ -45,6 +45,12 @@ jobs:
         if: github.event_name != 'schedule'  # scheduled runs use code that was already tested when it was pushed
         run: python -m unittest discover -s tests -t .
 
+      - name: Check whether FRED's API answers from GitHub's servers (one-time check)
+        continue-on-error: true
+        run: |
+          curl -sS -o /dev/null -w "FRED API without a key: HTTP %{http_code} in %{time_total}s\n" --max-time 30 "https://api.stlouisfed.org/fred/series/observations?series_id=GNPCA&file_type=json" || true
+          curl -sS -o /dev/null -w "FRED download page: HTTP %{http_code} in %{time_total}s\n" --max-time 30 "https://fred.stlouisfed.org/graph/fredgraph.csv?id=GNPCA" || true
+
       - name: Build data
         env:
           MT_SEC_CONTACT: ${{ secrets.SEC_CONTACT }}
