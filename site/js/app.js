@@ -182,7 +182,7 @@
   // New data arrives quietly: the page is redrawn in place once the reader pauses (no click, key, scroll or
   // pointer movement for a few seconds, no menu or text box in use), keeping the scroll position, open
   // sections and sideways-scrolled tables. Only files whose fingerprint changed are fetched again.
-  const DATASETS = ['charts_macro', 'charts_markets', 'news', 'odds', 'yields', 'lens', 'indexes'];
+  const DATASETS = ['charts_macro', 'charts_markets', 'news', 'odds', 'yields', 'lens', 'indexes', 'calendar'];
   let inUse = new Set(); // files the page on screen asked for
   let lastInput = 0, pointerIsDown = false, quietTimer = null, quietPending = false;
   const touched = () => { lastInput = Date.now(); };
@@ -252,7 +252,7 @@
     MT.toast('Building the snapshot…');
     try {
       await MT.need('charts_macro', 'charts_markets', 'news');
-      for (const n of ['odds', 'lens', 'yields', 'indexes']) { try { await MT.need(n); } catch (e) { /* snapshot without that page */ } }
+      for (const n of ['odds', 'lens', 'yields', 'indexes', 'calendar']) { try { await MT.need(n); } catch (e) { /* snapshot without that page */ } }
       const files = ['css/app.css', 'js/core.js', 'js/charts.js', 'js/pages.js', 'js/app.js'];
       const [css, ...js] = await Promise.all(files.map((f) => fetch(f, { cache: 'no-cache' }).then((r) => { if (!r.ok) throw new Error(f); return r.text(); })));
       const S = MT.state;

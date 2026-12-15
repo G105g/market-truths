@@ -84,6 +84,25 @@ BASIS_TEXT = {
     "usual": "Estimate from the company's usual report week; not yet announced",
 }
 TIMING_TEXT = {"after": "After the close", "before": "Before the open", None: "Time not set"}
+LATER_TEXT = "Estimate from the company's usual report week, a later quarter; not yet announced"
+
+
+def later_events(rows: list[dict], until: dt.date) -> list[dict]:
+    """The reports after the next one, up to a date, from each company's usual report weeks. These fill the
+    year calendar; every one is an estimate and says so."""
+    usual = {sym: weeks for sym, _n, _t, _tm, weeks, _ir in config.EARNINGS}
+    out = []
+    for r in rows:
+        weeks = usual.get(r["sym"])
+        if not weeks:
+            continue
+        after = dt.date.fromisoformat(r["next"] or r["last"] or until.isoformat())
+        for d in usual_dates(weeks, range(after.year, until.year + 1)):
+            if d > after + 40 * DAY and d <= until:
+                out.append({"date": d.isoformat(), "time": None, "title": f"{r['name']} earnings ({r['sym']})", "kind": "earnings",
+                            "importance": 1, "source": r["name"], "url": r["ir"], "note": LATER_TEXT,
+                            "when_text": TIMING_TEXT.get(r["timing"], "Time not set"), "est": True, "sym": r["sym"], "tags": r["tags"]})
+    return out
 
 
 def calendar_events(rows: list[dict]) -> list[dict]:

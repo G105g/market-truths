@@ -149,6 +149,20 @@ class EarningsTests(unittest.TestCase):
         self.assertEqual(conf["note"], "Date announced by the company; checked 2026-12-09")
         self.assertNotIn("CCC", {e["sym"] for e in ev})
 
+    @patched
+    def test_later_events_fill_the_year_with_labeled_estimates(self):
+        rows = earnings.plan(D(2026, 12, 9), SEC)
+        later = earnings.later_events(rows, D(2027, 12, 31))
+        by = {}
+        for e in later:
+            by.setdefault(e["sym"], []).append(e["date"])
+        # Alpha's next report (Feb 17) is not repeated; the later quarters fall on its usual Wednesdays
+        self.assertEqual(by["AAA"], ["2027-05-19", "2027-08-18", "2027-11-17"])
+        self.assertEqual(by["BBB"], ["2027-01-26"])
+        self.assertNotIn("CCC", by)                                  # no usual weeks: nothing is guessed
+        self.assertTrue(all(e["est"] and e["importance"] == 1 and e["note"] == earnings.LATER_TEXT for e in later))
+        self.assertEqual(earnings.later_events(rows, D(2027, 6, 1)), [e for e in later if e["date"] <= "2027-06-01"])
+
 
 class CalendarTests(unittest.TestCase):
     @patched
@@ -174,6 +188,26 @@ class CalendarTests(unittest.TestCase):
         self.assertEqual(keys, sorted(keys))
         self.assertEqual(len(by), len(ev))
         self.assertTrue(all(D(2026, 11, 29) <= D.fromisoformat(e["date"]) <= D(2027, 4, 8) for e in ev))
+
+    @patched
+    def test_year_calendar(self):
+        today = D(2026, 12, 9)
+        rows = earnings.plan(today, SEC)
+        start, end = D(2026, 1, 1), D(2027, 12, 31)
+        fomc = [{"start": "2026-01-27", "end": "2026-01-28", "sep": False}, {"start": "2027-11-16", "end": "2027-11-17", "sep": True}]
+        ev = events.build_calendar(fomc, [], today, past_days=(today - start).days, ahead_days=(end - today).days,
+                                   earn_rows=rows, later_earnings=True)
+        titles = {(e["date"], e["title"]) for e in ev}
+        self.assertIn(("2026-01-28", "Fed rate decision"), titles)                        # past meetings this year
+        self.assertIn(("2027-11-17", "Fed rate decision with new projections"), titles)   # and next year's
+        self.assertIn(("2027-11-25", "US stock market closed: Thanksgiving Day"), titles)
+        self.assertIn(("2027-08-18", "Alpha earnings (AAA)"), titles)                     # a later quarter, estimated
+        self.assertTrue(all(start <= D.fromisoformat(e["date"]) <= end for e in ev))
+        # the four-month calendar does not guess later quarters
+        short = events.build_calendar(fomc, [], today, earn_rows=rows)
+        self.assertIn(("2027-01-26", "Beta earnings (BBB)"), titles)
+        self.assertNotIn(("2027-01-26", "Beta earnings (BBB)"), {(e["date"], e["title"]) for e in short})   # inside its window
+        self.assertFalse(any(e["note"] == earnings.LATER_TEXT for e in short))
 
 
 if __name__ == "__main__":

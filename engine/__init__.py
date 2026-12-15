@@ -1,3 +1,3 @@
 """Market Truths data engine: fetch, validate, compute, build. Rule-based, no AI."""
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"

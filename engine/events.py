@@ -119,7 +119,10 @@ def fed_events(raw: list[dict]) -> list[dict]:
 
 
 def build_calendar(fomc: list[dict], bea: list[dict], today: dt.date, past_days: int = 10, ahead_days: int = 120,
-                   fedcal: list[dict] | None = None, auctions: dict | None = None, earn_rows: list[dict] | None = None) -> list[dict]:
+                   fedcal: list[dict] | None = None, auctions: dict | None = None, earn_rows: list[dict] | None = None,
+                   later_earnings: bool = False) -> list[dict]:
+    """Dated events from past_days before today to ahead_days after it. later_earnings adds the estimated reports
+    after each company's next one (for the year calendar)."""
     lo, hi = today - dt.timedelta(days=past_days), today + dt.timedelta(days=ahead_days)
     ev = []
     seen = set()
@@ -183,7 +186,7 @@ def build_calendar(fomc: list[dict], bea: list[dict], today: dt.date, past_days:
     for e in marketcal.market_events(lo, hi):
         url = "https://www.nyse.com/markets/hours-calendars" if "close" in e["title"].lower() else "https://www.theocc.com/"
         add(e["date"].isoformat(), e["time"], e["title"], "market", e["importance"], "Exchange rules", url, e["note"])
-    for e in earnings.calendar_events(earn_rows or []):
+    for e in earnings.calendar_events(earn_rows or []) + (earnings.later_events(earn_rows or [], hi) if later_earnings else []):
         add(e["date"], None, e["title"], "earnings", e["importance"], e["source"], e["url"], e["note"],
             when_text=e["when_text"], est=e["est"], sym=e["sym"], tags=e["tags"])
     for m in config.MANUAL_EVENTS:

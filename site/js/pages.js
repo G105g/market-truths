@@ -1763,19 +1763,181 @@
   };
 
   /* ------------------------------------------------------------ Calendar */
+  /* ------------------------------------------------------------ calendar views: month, week and year */
+  const CV_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const CV_WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  // four colors at most, so every pair stays apart for color-blind readers; the rest fold into "Other dates"
+  const CV_CATS = [['fed', 'Fed'], ['co', 'Earnings and companies'], ['data', 'Economic data'], ['other', 'Other dates']];
+  const CV_ORDER = { fed: 0, co: 1, data: 2, other: 3 };
+  const cvAdd = (s, n) => { const t = new Date(s + 'T12:00:00Z'); t.setUTCDate(t.getUTCDate() + n); return t.toISOString().slice(0, 10); };
+  const cvDow = (s) => new Date(s + 'T12:00:00Z').getUTCDay();
+  const cvIso = (y, m, dd) => `${y}-${String(m + 1).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
+  const cvDays = (y, m) => new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  const cvCat = (e) => e.kind === 'fed' ? 'fed' : ['earnings', 'filing', 'supply'].includes(e.kind) ? 'co' : e.kind === 'data' ? 'data' : 'other';
+  const cvClosed = (e) => e.kind === 'market' && /^US stock market closed/.test(e.title);
+  const cvEarly = (e) => e.kind === 'market' && /^Early close/.test(e.title);
+  const CV_SHORT = [[/^Consumer Price Index/, 'CPI'], [/^Employment Situation/, 'Jobs report'], [/^PCE inflation/, 'PCE inflation'], [/^GDP/, 'GDP'],
+    [/^Producer Price Index/, 'PPI'], [/^Job openings/, 'Job openings'], [/^Weekly jobless claims/, 'Jobless claims']];
+
+  function cvLabel(e) {
+    const t = e.title;
+    if (e.kind === 'fed') {
+      if (e.decision || /^Fed rate decision/.test(t)) return 'Fed decision';
+      if (/^Fed meeting minutes/.test(t)) return 'Fed minutes';
+      if (/^Beige Book/.test(t)) return 'Beige Book';
+      const who = t.match(/^(Speech|Testimony|Discussion|Remarks)\b.*?([A-Z][A-Za-z'-]+)\s*$/);
+      return who ? `Fed: ${who[2]} ${who[1].toLowerCase()}` : t;
+    }
+    if (e.kind === 'earnings' && e.sym) return /^[A-Z]{1,5}$/.test(e.sym) ? e.sym : t.replace(/ earnings.*$/, '');
+    if (e.kind === 'market') return cvClosed(e) ? 'Market closed' : cvEarly(e) ? 'Closes 1 PM' : /^Quarterly/.test(t) ? 'Quarterly expiration' : 'Options expiration';
+    if (e.kind === 'global') return `${e.source} decision`;
+    if (e.kind === 'auction') return t.replace(/^Treasury auction:\s*/, '') + ' auction';
+    const s = CV_SHORT.find(([re]) => re.test(t));
+    return s ? s[1] : t.split(/, | \(/)[0];
+  }
+  function cvTime(e) {
+    if (e.utc && e.time_et) return fmt.et(e.utc).replace(' ET', '');
+    return e.when_text || 'All day';
+  }
+  const cvSort = (a, b) => (b.importance - a.importance) || (CV_ORDER[cvCat(a)] - CV_ORDER[cvCat(b)]) || String(a.utc || '9').localeCompare(String(b.utc || '9'));
+  const cvAria = (ds, all, today) => `${fmt.wd(ds)}, ${fmt.mdy(ds)}${ds === today ? ', today' : ''}: ` +
+    (all.length ? all.map((e) => e.title + (e.est ? ' (estimated date)' : '')).join('; ') : 'nothing on the calendar');
+  const cvWeekTitle = (s, e) => s.slice(0, 4) !== e.slice(0, 4) ? `${fmt.mdy(s)} – ${fmt.mdy(e)}`
+    : s.slice(5, 7) !== e.slice(5, 7) ? `${fmt.md(s)} – ${fmt.md(e)}, ${e.slice(0, 4)}` : `${fmt.md(s)} – ${+e.slice(8)}, ${e.slice(0, 4)}`;
+
+  /** A calendar card with month, week and year views. getItems() returns the events to show (already filtered by the
+   *  page's own choices); range is {from, to}, the dates the data covers. View and selected day are shared by pages. */
+  function calView(getItems, range) {
+    const st = MT.state.cv || (MT.state.cv = { view: 'month', cursor: null, sel: null });
+    const box = h('section', { class: 'card cv', 'aria-label': 'Calendar' });
+    const from = (range && range.from) || '0000-01-01', to = (range && range.to) || '9999-12-31';
+    let today = fmt.etDate(), byDay = new Map();
+
+    const pick = (ds) => { st.sel = ds; if (st.view !== 'year') st.cursor = ds; draw(true); };
+    function dayParts(ds) {
+      const all = byDay.get(ds) || [];
+      return { all, closed: all.find(cvClosed), early: all.find(cvEarly), evs: all.filter((e) => !cvClosed(e) && !cvEarly(e)) };
+    }
+    const pill = (e) => h('span', { class: 'cv-ev', 'data-c': cvCat(e), 'data-est': e.est ? '1' : null }, cvLabel(e));
+    const dots = (evs) => h('span', { class: 'cv-dots', 'aria-hidden': 'true' },
+      [...new Set(evs.map(cvCat))].sort((a, b) => CV_ORDER[a] - CV_ORDER[b]).map((c) => h('i', { 'data-c': c })));
+
+    function month(y, mi) {
+      const first = cvIso(y, mi, 1), lead = cvDow(first);
+      const cells = Math.ceil((lead + cvDays(y, mi)) / 7) * 7, start = cvAdd(first, -lead);
+      const grid = h('div', { class: 'cv-month' }, CV_WD.map((w) => h('div', { class: 'cv-wd', 'aria-hidden': 'true' }, w)));
+      for (let i = 0; i < cells; i++) {
+        const ds = cvAdd(start, i), { all, closed, early, evs } = dayParts(ds), wd = cvDow(ds);
+        const cls = ['cv-day', +ds.slice(5, 7) - 1 !== mi ? 'out' : '', ds === today ? 'today' : '', ds === st.sel ? 'sel' : '',
+          wd === 0 || wd === 6 ? 'we' : '', closed ? 'closed' : '', ds < today ? 'past' : ''].filter(Boolean).join(' ');
+        grid.append(h('button', { type: 'button', class: cls, 'data-ds': ds, 'aria-label': cvAria(ds, all, today), 'aria-pressed': String(ds === st.sel), onclick: () => pick(ds) },
+          h('span', { class: 'cv-n' }, String(+ds.slice(8))),
+          closed ? h('span', { class: 'cv-note' }, 'Market closed') : early ? h('span', { class: 'cv-note' }, 'Closes 1 PM') : null,
+          evs.length ? h('span', { class: 'cv-evs' }, evs.slice(0, 3).map(pill), evs.length > 3 ? h('span', { class: 'cv-more' }, `+${evs.length - 3} more`) : null) : null,
+          evs.length ? dots(evs) : null));
+      }
+      return grid;
+    }
+    function week(s) {
+      const wrap = h('div', { class: 'cv-week' });
+      for (let i = 0; i < 7; i++) {
+        const ds = cvAdd(s, i), { all, closed, early, evs } = dayParts(ds);
+        const cls = ['cv-wcol', ds === today ? 'today' : '', ds === st.sel ? 'sel' : '', i === 0 || i === 6 ? 'we' : '', closed ? 'closed' : ''].filter(Boolean).join(' ');
+        wrap.append(h('div', { class: cls },
+          h('button', { type: 'button', class: 'cv-whead', 'data-ds': ds, 'aria-label': cvAria(ds, all, today), 'aria-pressed': String(ds === st.sel), onclick: () => pick(ds) },
+            h('span', { class: 'cv-wdn' }, CV_WD[i]), h('span', { class: 'cv-n' }, String(+ds.slice(8))),
+            closed ? h('span', { class: 'cv-note' }, 'Market closed') : early ? h('span', { class: 'cv-note' }, 'Closes 1 PM') : null),
+          evs.length ? h('ul', { class: 'cv-wlist' }, evs.map((e) => h('li', { class: 'cv-witem', 'data-c': cvCat(e), 'data-est': e.est ? '1' : null },
+            h('span', { class: 'cv-t' }, cvTime(e)), h('span', { class: 'cv-l' }, e.title, e.est ? h('span', { class: 'badge est' }, 'Est.') : null))))
+            : h('p', { class: 'cv-none' }, closed ? 'No trading' : 'Nothing scheduled')));
+      }
+      return wrap;
+    }
+    function year(y) {
+      const wrap = h('div', { class: 'cv-year' });
+      for (let mi = 0; mi < 12; mi++) {
+        const first = cvIso(y, mi, 1), lead = cvDow(first), n = cvDays(y, mi);
+        let count = 0;
+        const g = h('div', { class: 'cv-mgrid' }, ['S', 'M', 'T', 'W', 'T', 'F', 'S'].map((w) => h('span', { class: 'cv-mwd', 'aria-hidden': 'true' }, w)));
+        for (let i = 0; i < lead; i++) g.append(h('span', { 'aria-hidden': 'true' }));
+        for (let dd = 1; dd <= n; dd++) {
+          const ds = cvIso(y, mi, dd), { all, closed, evs } = dayParts(ds);
+          count += evs.length;
+          const cls = ['cv-md', ds === today ? 'today' : '', ds === st.sel ? 'sel' : '', closed ? 'closed' : '', evs.length ? 'has' : ''].filter(Boolean).join(' ');
+          g.append(h('button', { type: 'button', class: cls, 'data-ds': ds, 'aria-label': cvAria(ds, all, today), 'aria-pressed': String(ds === st.sel), onclick: () => pick(ds) },
+            h('span', null, String(dd)), evs.length ? dots(evs) : null));
+        }
+        wrap.append(h('div', { class: 'cv-mini' },
+          h('button', { type: 'button', class: 'cv-mtitle', 'aria-label': `Open ${CV_MONTHS[mi]} ${y} as a month`, onclick: () => { st.view = 'month'; st.cursor = first; draw(); } },
+            CV_MONTHS[mi], h('small', null, count ? `${count} date${count === 1 ? '' : 's'}` : '')), g));
+      }
+      return wrap;
+    }
+
+    function draw(refocus) {
+      today = fmt.etDate();
+      st.sel = st.sel || today;
+      st.cursor = st.cursor || st.sel;
+      const items = getItems();
+      byDay = new Map();
+      for (const e of items) { if (!byDay.has(e.date)) byDay.set(e.date, []); byDay.get(e.date).push(e); }
+      for (const l of byDay.values()) l.sort(cvSort);
+      const y = +st.cursor.slice(0, 4), mi = +st.cursor.slice(5, 7) - 1;
+      let title, body, pStart, pEnd;
+      if (st.view === 'year') { title = String(y); body = year(y); pStart = `${y}-01-01`; pEnd = `${y}-12-31`; }
+      else if (st.view === 'week') { pStart = cvAdd(st.cursor, -cvDow(st.cursor)); pEnd = cvAdd(pStart, 6); title = cvWeekTitle(pStart, pEnd); body = week(pStart); }
+      else { title = `${CV_MONTHS[mi]} ${y}`; body = month(y, mi); pStart = cvIso(y, mi, 1); pEnd = cvIso(y, mi, cvDays(y, mi)); }
+      const step = (dir) => {
+        if (st.view === 'year') st.cursor = cvIso(y + dir, 0, 1);
+        else if (st.view === 'week') st.cursor = cvAdd(st.cursor, 7 * dir);
+        else st.cursor = new Date(Date.UTC(y, mi + dir, 1)).toISOString().slice(0, 10);
+        draw();
+      };
+      const unit = { month: 'month', week: 'week', year: 'year' }[st.view] || 'month';
+      const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Calendar view' }, [['month', 'Month'], ['week', 'Week'], ['year', 'Year']].map(([v, l]) =>
+        h('button', { type: 'button', 'aria-pressed': String(st.view === v), onclick: () => { st.view = v; st.cursor = st.sel; draw(); } }, l)));
+      const nav = h('div', { class: 'cv-navs' },
+        h('button', { type: 'button', class: 'btn cv-nav', 'aria-label': `Previous ${unit}`, disabled: pStart <= from, onclick: () => step(-1) }, '‹'),
+        h('button', { type: 'button', class: 'btn cv-nav', onclick: () => { st.cursor = st.sel = today; draw(); } }, 'Today'),
+        h('button', { type: 'button', class: 'btn cv-nav', 'aria-label': `Next ${unit}`, disabled: pEnd >= to, onclick: () => step(1) }, '›'));
+      const shown = new Set();
+      for (const [ds, l] of byDay) if (ds >= pStart && ds <= pEnd) l.forEach((e) => { if (!cvClosed(e) && !cvEarly(e)) shown.add(cvCat(e)); });
+      const legend = h('div', { class: 'cv-legend' },
+        CV_CATS.filter(([c]) => shown.has(c)).map(([c, l]) => h('span', { class: 'cv-key' }, h('i', { 'data-c': c }), l)),
+        h('span', { class: 'cv-key' }, h('i', { class: 'est' }), 'Dashed: estimated date'),
+        h('span', { class: 'cv-key' }, h('i', { class: 'closed' }), 'Striped: market closed'));
+      const { all: dayEv } = dayParts(st.sel);
+      const panel = h('div', { class: 'cv-daypanel', 'aria-live': 'polite' },
+        h('h3', null, `${fmt.wd(st.sel)}, ${fmt.mdy(st.sel)}${st.sel === today ? ' · Today' : ''}`),
+        dayEv.length ? h('div', { class: 'list' }, dayEv.map(eventRow)) : h('p', { class: 'small muted' }, 'Nothing on this day for what is chosen above.'));
+      MT.clear(box).append(
+        h('div', { class: 'cv-head' }, h('h2', { class: 'cv-title', 'aria-live': 'polite' }, title), nav, seg),
+        legend, body,
+        h('p', { class: 'cv-foot' }, `Pick a day to see its details. The calendar runs from ${fmt.mdy(from)} to ${fmt.mdy(to)}; months already past show the Fed, market holidays and reports on file, not every data release.`),
+        panel);
+      if (refocus) { const t = box.querySelector(`[data-ds="${st.sel}"]`); if (t) t.focus({ preventScroll: true }); }
+    }
+    return { el: box, draw };
+  }
+
   const CAL_KINDS = [['All', null], ['Fed', ['fed']], ['Economic data', ['data']], ['Earnings and companies', ['earnings', 'filing', 'supply']],
     ['Treasury auctions', ['auction']], ['Other central banks', ['global']], ['Market hours and expirations', ['market']]];
   P.events = async function (root) {
-    const ev = L().calendar || [];
+    try { await MT.need('calendar'); } catch (e) { /* older data: the four-month list only */ }
+    const yr = MT.state.calendar && Array.isArray(MT.state.calendar.events) ? MT.state.calendar : null;
+    const ev = yr ? yr.events : (L().calendar || []);
     const st = MT.state.calUi || (MT.state.calUi = { major: false, kind: 0 });
     const now = Date.now();
+    const today0 = fmt.etDate(), horizon = cvAdd(today0, 120), cutoff = cvAdd(today0, -10);
     const isPast = (e) => (e.utc ? Date.parse(e.utc) : MT.day(e.date).getTime() + 86400000) < now;
     const box = h('div');
+    const chosen = () => { const kinds = CAL_KINDS[st.kind][1]; return ev.filter((e) => (!st.major || e.importance >= 3) && (!kinds || kinds.includes(e.kind))); };
+    const cv = calView(chosen, yr || {});
     function draw() {
       MT.clear(box);
-      const kinds = CAL_KINDS[st.kind][1];
-      const list = ev.filter((e) => (!st.major || e.importance >= 3) && (!kinds || kinds.includes(e.kind)));
-      const fut = list.filter((e) => !isPast(e)), past = list.filter(isPast).reverse();
+      cv.draw();
+      const list = chosen();
+      const fut = list.filter((e) => !isPast(e) && e.date <= horizon), past = list.filter((e) => isPast(e) && e.date >= cutoff).reverse();
       const groups = h('div', { class: 'list' });
       let lastDay = null;
       const today = fmt.etDate();
@@ -1796,7 +1958,7 @@
       b.addEventListener('click', () => { st.major = v; seg.querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x === b))); draw(); });
       return b;
     }));
-    const count = (kinds) => ev.filter((e) => !isPast(e) && (!kinds || kinds.includes(e.kind))).length;
+    const count = (kinds) => ev.filter((e) => !isPast(e) && e.date <= horizon && (!kinds || kinds.includes(e.kind))).length;
     const chips = h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter events by kind' },
       CAL_KINDS.map(([l, kinds], i) => {
         const n = count(kinds);
@@ -1805,7 +1967,7 @@
         return b;
       }));
     root.append(pageHead('All events', 'Fed decisions and speeches, official data, Treasury auctions, other central banks, earnings and market dates. Times are US Eastern; your local time is shown when it differs.'),
-      chips, h('div', { class: 'filters' }, seg), box,
+      chips, h('div', { class: 'filters' }, seg), cv.el, h('div', { style: { height: '14px' } }), box,
       h('p', { class: 'foot-note' }, `Sources: Federal Reserve FOMC and events calendars, BEA release calendar, BLS release schedules (checked by hand ${'on ' + (ev.find((e) => e.source === 'BLS')?.note || '').replace('Schedule checked ', '')}; BLS blocks automated readers), the Labor Department’s jobless-claims schedule rule, TreasuryDirect’s auction schedule, the ECB, Bank of England and Bank of Japan meeting calendars, exchange rules for holidays and option expirations, and company investor-relations pages and SEC filing dates for earnings. Dates marked “Est.” are estimates and say how they were made.`));
     draw();
   };
@@ -1813,7 +1975,8 @@
   /* ------------------------------------------------------------ Key dates (Calendar section) */
   const MAG7 = ['AAPL', 'MSFT', 'GOOGL', 'AMZN', 'META', 'NVDA', 'TSLA'];
   const KD_KEY = 'mt-keydates';
-  const KD_GROUPS = [['fed', 'Fed decisions and minutes'], ['fedtalk', 'Other Fed speeches'], ['mag7', 'Magnificent 7'], ['ai', 'AI'], ['memory', 'Memory'], ['mine', 'Your names']];
+  const KD_GROUPS = [['fed', 'Fed decisions and minutes'], ['fedtalk', 'Other Fed speeches'], ['mag7', 'Magnificent 7'], ['ai', 'AI'], ['memory', 'Memory'],
+    ['mine', 'Your names'], ['data', 'Major economic data'], ['mkt', 'Market holidays']];
   const KD_TIMING = { after: 'After the close', before: 'Before the open', '': 'Time not set' };
   const KD_SYM = /^[A-Z0-9.^=-]{1,12}$/;
 
@@ -1822,7 +1985,7 @@
     try { s = JSON.parse(localStorage.getItem(KD_KEY) || 'null'); } catch (e) { /* storage blocked: defaults */ }
     s = s && typeof s === 'object' ? s : {};
     return {
-      on: Object.assign({ fed: true, fedtalk: false, mag7: true, ai: true, memory: true, mine: true }, s.on || {}),
+      on: Object.assign({ fed: true, fedtalk: false, mag7: true, ai: true, memory: true, mine: true, data: false, mkt: true }, s.on || {}),
       add: (Array.isArray(s.add) ? s.add : []).filter((x) => typeof x === 'string' && KD_SYM.test(x)).slice(0, 80),
       own: (Array.isArray(s.own) ? s.own : []).filter((x) => x && typeof x.sym === 'string' && KD_SYM.test(x.sym) && /^\d{4}-\d{2}-\d{2}$/.test(x.date || '')).slice(0, 80),
     };
@@ -1833,13 +1996,15 @@
 
   P.calendar = async function (root) {
     const d = L();
-    const cal = d.calendar || [];
+    try { await MT.need('calendar'); } catch (e) { /* older data: the four-month list only */ }
+    const yr = MT.state.calendar && Array.isArray(MT.state.calendar.events) ? MT.state.calendar : null;
+    const cal = yr ? yr.events : (d.calendar || []);
     const earn = d.earnings || [];
     const tracked = new Map(earn.map((r) => [r.sym, r]));
     const st = kdLoad();
     const now = Date.now();
     const today = fmt.etDate();
-    const cutoff = new Date(MT.day(today).getTime() - 10 * 86400000).toISOString().slice(0, 10);
+    const cutoff = cvAdd(today, -10), horizon = cvAdd(today, 120);
     const isPast = (e) => (e.utc ? Date.parse(e.utc) : MT.day(e.date).getTime() + 86400000) < now;
     const chipsBox = h('div', { class: 'filters', role: 'group', 'aria-label': 'What to show' });
     const listBox = h('div'), mineBox = h('div');
@@ -1852,11 +2017,14 @@
         } else if (e.kind === 'earnings' && e.sym) {
           const r = tracked.get(e.sym);
           if ((r && kdGroupsOf(r).some((g) => st.on[g])) || (st.on.mine && st.add.includes(e.sym))) out.push(e);
+        } else if (e.kind === 'data') {
+          if (st.on.data && e.importance >= 3) out.push(e);
+        } else if (e.kind === 'market') {
+          if (st.on.mkt && (cvClosed(e) || cvEarly(e))) out.push(e);
         }
       }
       if (st.on.mine) {
         for (const x of st.own) {
-          if (x.date < cutoff) continue;
           out.push({ date: x.date, time_et: null, utc: null, title: `${x.sym} earnings (your entry)`, kind: 'earnings', importance: 2,
             source: 'Entered by you', url: null, note: null, when_text: KD_TIMING[x.timing || ''], est: false, sym: x.sym });
         }
@@ -1874,7 +2042,7 @@
     function drawList() {
       MT.clear(listBox);
       const all = items();
-      const fut = all.filter((e) => !isPast(e)), past = all.filter((e) => isPast(e) && e.date >= cutoff).reverse();
+      const fut = all.filter((e) => !isPast(e) && e.date <= horizon), past = all.filter((e) => isPast(e) && e.date >= cutoff).reverse();
       const groups = h('div', { class: 'list' });
       const tomorrow = fmt.etDate(new Date(Date.now() + 86400000).toISOString());
       let lastDay = null;
@@ -1953,9 +2121,10 @@
           return b;
         })) : null));
     }
-    function draw() { drawChips(); drawList(); drawMine(); }
+    const cv = calView(items, yr || {});
+    function draw() { drawChips(); cv.draw(); drawList(); drawMine(); }
     root.append(pageHead('Key dates', 'Fed decisions and the earnings of the biggest names: the Magnificent 7, AI and memory. Add your own names below. Times are US Eastern.'),
-      chipsBox, listBox, h('div', { style: { marginTop: '14px' } }, mineBox),
+      chipsBox, cv.el, h('div', { style: { height: '14px' } }), listBox, h('div', { style: { marginTop: '14px' } }, mineBox),
       h('p', { class: 'foot-note' }, 'Fed dates come from the ', MT.link('Federal Reserve calendar', FED_CAL),
         '. Earnings dates a company has announced are marked as such; the rest are estimates labeled “Est.”. Data releases, auctions and other dates are under All events.'),
       footNote());

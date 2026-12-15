@@ -571,6 +571,12 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
     earn_rows = earnings.plan(today, R["sec"] or {})
     auctions = R["auctions"] or {"upcoming": [], "recent": []}
     cal = events.build_calendar(R["fomc"] or [], R["bea"] or [], today, fedcal=R["fedcal"] or [], auctions=auctions, earn_rows=earn_rows)
+    # the Calendar section's month, week and year views: from January 1 this year to the end of next year
+    cal_from, cal_to = dt.date(today.year, 1, 1), dt.date(today.year + 1, 12, 31)
+    cal_year = {"built": iso(now), "from": cal_from.isoformat(), "to": cal_to.isoformat(),
+                "events": events.build_calendar(R["fomc"] or [], R["bea"] or [], today, past_days=(today - cal_from).days,
+                                                ahead_days=(cal_to - today).days, fedcal=R["fedcal"] or [], auctions=auctions,
+                                                earn_rows=earn_rows, later_earnings=True)}
     for c in (ylds or {}).get("checks", []) + (idx or {}).get("checks", []):
         health.check(c["name"], c["ok"], c["detail"])
     if ylds:
@@ -657,7 +663,7 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
              "odds": odds_data or {"available": False, "built": iso(now)},
              "yields": ylds or {"available": False, "built": iso(now)},
              "indexes": idx if idx and idx.get("indexes") else {"available": False, "built": iso(now)},
-             "lens": lens_data or {"available": False, "built": iso(now)}}
+             "lens": lens_data or {"available": False, "built": iso(now)}, "calendar": cal_year}
     for name, obj in parts.items():
         if name in ("odds", "lens") and not (odds_new if name == "odds" else lens_new):
             stamps[name], sizes[name] = prev_stamps[name], (out / f"{name}.json").stat().st_size  # reused as it is
