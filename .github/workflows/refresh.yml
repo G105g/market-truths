@@ -26,7 +26,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45  # the first run downloads every long history; later runs reuse the cache and take a few minutes
     steps:
       - uses: actions/checkout@v7
 
