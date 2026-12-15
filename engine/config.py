@@ -115,6 +115,9 @@ MARKETS: list[tuple[str, str, str]] = [
     ("HYG", "High-yield bonds (HYG)", "credit"), ("JNK", "High-yield bonds (JNK)", "credit"), ("LQD", "Investment-grade bonds (LQD)", "credit"),
     ("BKLN", "Leveraged loans (BKLN)", "credit"), ("BIZD", "BDC fund (BIZD)", "credit"), ("TLT", "Long Treasuries (TLT)", "credit"),
     ("KRE", "Regional banks (KRE)", "banks"), ("KBE", "Bank stocks (KBE)", "banks"),
+    ("JPM", "JPMorgan Chase", "banks"), ("BAC", "Bank of America", "banks"), ("WAL", "Western Alliance", "banks"),
+    ("ZION", "Zions Bancorporation", "banks"), ("FLG", "Flagstar Financial", "banks"),
+    ("MAIN", "Main Street Capital", "privcredit"), ("GBDC", "Golub Capital BDC", "privcredit"), ("HTGC", "Hercules Capital", "privcredit"),
     ("ARCC", "Ares Capital", "privcredit"), ("OBDC", "Blue Owl Capital Corp", "privcredit"), ("BXSL", "Blackstone Secured Lending", "privcredit"),
     ("FSK", "FS KKR Capital", "privcredit"), ("APO", "Apollo", "privcredit"), ("ARES", "Ares Management", "privcredit"),
     ("BX", "Blackstone", "privcredit"), ("KKR", "KKR", "privcredit"), ("OWL", "Blue Owl", "privcredit"),
@@ -155,7 +158,6 @@ FEEDS: list[tuple[str, str, str, str]] = [
     ("ft_markets", "Financial Times", "https://www.ft.com/markets?format=rss", "press"),
     ("investing", "Investing.com", "https://www.investing.com/rss/news.rss", "press"),
     ("seeking_alpha", "Seeking Alpha", "https://seekingalpha.com/market_currents.xml", "press"),
-    ("bi_markets", "Business Insider", "https://markets.businessinsider.com/rss/news", "press"),
     ("fortune", "Fortune", "https://fortune.com/feed/fortune-feeds/?id=3230629", "press"),
     ("nyt_business", "New York Times", "https://rss.nytimes.com/services/xml/rss/nyt/Business.xml", "general"),
     ("nyt_economy", "New York Times", "https://rss.nytimes.com/services/xml/rss/nyt/Economy.xml", "general"),
@@ -223,7 +225,8 @@ MANUAL_EVENTS_CHECKED = "2026-12-07"
 # SEC filings watch (runs only when a contact string is configured, as SEC fair-access rules ask)
 SEC_WATCH = ["NVDA", "MSFT", "AAPL", "GOOGL", "AMZN", "META", "TSLA", "JPM", "NFLX", "WMT", "LLY", "DELL",
              "ORCL", "AVGO", "AMD", "MU", "WDC", "STX", "SNDK", "CRWV",
-             "SMCI", "PLTR", "VRT", "CEG", "NBIS", "ARCC", "OBDC", "BXSL", "FSK", "APO", "ARES", "BX", "KKR", "OWL", "ANT", "SPCX"]
+             "SMCI", "PLTR", "VRT", "CEG", "NBIS", "ARCC", "OBDC", "BXSL", "FSK", "APO", "ARES", "BX", "KKR", "OWL", "ANT", "SPCX",
+             "MAIN", "GBDC", "HTGC", "BAC", "WAL", "ZION", "FLG"]
 SEC_8K_ITEMS = {
     "1.03": "Bankruptcy or receivership",
     "2.04": "Triggering event that accelerates an obligation",

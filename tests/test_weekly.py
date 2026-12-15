@@ -55,7 +55,9 @@ class WeeklyTests(unittest.TestCase):
         self.assertEqual(entry["title"], "Week in Review: December 7–11, 2026")
         self.assertIn("<h1>December 7–11, 2026</h1>", page)
         self.assertIn("No AI wrote this report", page)
-        self.assertIn("68 of 100", page)
+        self.assertIn("no bull or bear case", page)
+        for word in ("Headwinds", "headwinds", "Leans", "Odds from history", "Month radar"):  # facts only
+            self.assertNotIn(word, page)
         self.assertIn("Producer Price Index", page)  # next week's calendar
         self.assertNotIn("<script>alert", page)  # names from data are escaped
         self.assertIn("&lt;script&gt;", page)
@@ -80,6 +82,57 @@ class WeeklyTests(unittest.TestCase):
         self.assertIn("Micron earnings (MU) (Dec 17, estimated)", page)
         self.assertNotIn("Later earnings", page)                 # beyond the nine days ahead
         self.assertNotIn("(estimated date) (estimated date)", page)
+
+    def test_official_figures_released_in_the_week(self):
+        from engine.util import Cache
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cache = Cache(str(tmp))
+        cache.save("state/lastdates", {"CPIAUCSL": {"date": "2026-11-01", "seen": "2026-12-10T13:31:00Z"},
+                                       "DGS10": {"date": "2026-12-11", "seen": "2026-12-11T21:00:00Z"},   # daily: left out
+                                       "PAYEMS": {"date": "2026-10-01", "seen": "2026-11-20T13:31:00Z"}})  # before the week
+        L = sample_latest()
+        L["series"] = {
+            "CPIAUCSL": {"id": "CPIAUCSL", "name": "CPI, all items", "freq": "M", "date": "2026-11-01", "value": 3.1, "prev": 3.0,
+                         "unit": "%", "dp": 1, "display": "yoy"},
+            "DGS10": {"id": "DGS10", "name": "10-year Treasury yield", "freq": "D", "date": "2026-12-11", "value": 4.9, "unit": "%",
+                      "dp": 2, "display": "level"},
+            "PAYEMS": {"id": "PAYEMS", "name": "Nonfarm payrolls", "freq": "M", "date": "2026-10-01", "value": -6, "unit": "k", "dp": 0,
+                       "display": "change"},
+        }
+        now = dt.datetime(2026, 12, 12, 14, 5, tzinfo=dt.timezone.utc)
+        page, _ = weekly.build_html(L, None, {}, cache, now, dt.date(2026, 12, 12))
+        self.assertIn("Official figures released", page)
+        self.assertIn("3.1% from a year earlier", page)
+        self.assertIn("Nov 2026", page)
+        self.assertNotIn("10-year Treasury yield</td>", page)
+        self.assertNotIn("Nonfarm payrolls", page)
+        self.assertEqual(weekly.reading(-6, {"unit": "k", "dp": 0, "display": "change"}), "\u22126k from the month before")
+        self.assertEqual(weekly.reading(6.54, {"unit": "$T", "dp": 2, "display": "level"}), "$6.54T")
+        self.assertEqual(weekly.reading(1.25, {"unit": "pt", "dp": 2, "display": "level"}), "1.25 pt")
+
+    def test_rolling_report_keeps_latest_and_weekend_final(self):
+        import json
+        data, out = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        try:
+            (data / "latest.json").write_text(json.dumps(sample_latest()), encoding="utf-8")
+            e = weekly.run(data, None, out, pdf=False, today=dt.date(2026, 12, 15), rolling=True)  # a Tuesday
+            self.assertEqual(e["html"], "latest.html")
+            self.assertTrue(e["so_far"])
+            idx = json.loads((out / "index.json").read_text(encoding="utf-8"))
+            self.assertEqual(idx["latest"]["week_end"], "2026-12-15")
+            self.assertEqual(idx["reports"], [])                       # no final copy on a weekday
+            self.assertIn("the seven days to Tuesday, updated daily", (out / "latest.html").read_text(encoding="utf-8"))
+            weekly.run(data, None, out, pdf=False, today=dt.date(2026, 12, 19), rolling=True)  # Saturday
+            idx = json.loads((out / "index.json").read_text(encoding="utf-8"))
+            self.assertEqual([r["html"] for r in idx["reports"]], ["2026-12-18.html"])
+            self.assertEqual(idx["latest"]["week_end"], "2026-12-18")
+            self.assertTrue((out / "2026-12-18.html").exists())
+            weekly.run(data, None, out, pdf=False, today=dt.date(2026, 12, 19))  # the Saturday cloud job keeps the latest
+            self.assertEqual(json.loads((out / "index.json").read_text(encoding="utf-8"))["latest"]["html"], "latest.html")
+        finally:
+            shutil.rmtree(data, ignore_errors=True)
+            shutil.rmtree(out, ignore_errors=True)
 
     def test_index_keeps_one_entry_per_report(self):
         out = Path(tempfile.mkdtemp())

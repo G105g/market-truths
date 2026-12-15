@@ -191,7 +191,7 @@ main { flex: 1; min-width: 0; padding: 22px 28px 40px; }
   .subtabs a[aria-current="page"] { background: var(--brand); border-color: var(--brand); color: #fff; font-weight: 600; }
   .subtabs:empty { display: none; }
   .tabbar {
-    display: grid; grid-template-columns: repeat(5, 1fr);
+    display: grid; grid-template-columns: repeat(var(--tabs, 5), minmax(0, 1fr));
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
     height: calc(var(--tab-h) + env(safe-area-inset-bottom)); padding-bottom: env(safe-area-inset-bottom);
     background: var(--surface); border-top: 1px solid var(--border);
@@ -202,6 +202,7 @@ main { flex: 1; min-width: 0; padding: 22px 28px 40px; }
   }
   .tabbar a:hover { text-decoration: none; }
   .tabbar a svg { width: 22px; height: 22px; }
+  @media (max-width: 420px) { .tabbar a { font-size: 10px; letter-spacing: -0.1px; } .tabbar a svg { width: 20px; height: 20px; } }
   .tabbar a[aria-current="true"] { color: var(--link); }
   .topbar .wide-only { display: none; }
 }
@@ -563,7 +564,13 @@ ul.method { margin: 0; padding-left: 18px; display: grid; gap: 8px; font-size: 1
 }
 
 /* ------------------------------------------------------------------ candles, overview strip, yields together */
-.chartwrap.candles .cinfo { font-size: 12px; color: var(--ink-2); margin: 0 0 6px; min-height: 1.4em; }
+.chartwrap.candles .chead { display: flex; align-items: center; gap: 10px; margin: 0 0 6px; }
+.chartwrap.candles .cinfo { font-size: 12px; color: var(--ink-2); margin: 0; min-height: 1.4em; flex: 1; min-width: 0; }
+.zoombtns { display: flex; gap: 4px; flex: none; }
+.zoombtns .zb { width: 34px; height: 30px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface);
+  color: var(--ink); font-size: 18px; font-weight: 600; line-height: 1; cursor: pointer; padding: 0; }
+.zoombtns .zb:hover { background: var(--surface-2); }
+.zoombtns .zb:focus-visible { outline: 2px solid var(--s1); outline-offset: 1px; }
 /* drag the chart sideways to move through history */
 .chartwrap.candles .chart { cursor: grab; }
 .chartwrap.candles .chart.panning { cursor: grabbing; }
@@ -584,9 +591,13 @@ ul.method { margin: 0; padding-left: 18px; display: grid; gap: 8px; font-size: 1
 .cnav:active { cursor: grabbing; }
 .cnav svg { display: block; width: 100%; }
 .cnav text { fill: var(--ink-2); font-size: 10px; font-family: var(--font); }
-.cnav .navline { fill: none; stroke: var(--ink-2); stroke-width: 1; opacity: 0.8; }
+.cnav { background: var(--surface-2); border: 1px solid var(--border); }
+.cnav .navline { fill: none; stroke: var(--s1); stroke-width: 1.25; }
+.cnav .navarea { fill: var(--s1); fill-opacity: 0.16; stroke: none; }
+.cnav .navmask { fill: var(--surface); fill-opacity: 0.62; }
+.cnav .navgrip { stroke: var(--s1); stroke-width: 1; shape-rendering: crispEdges; }
 .cnav .axisline { stroke: var(--axis); stroke-width: 1; shape-rendering: crispEdges; }
-.cnav .navwin { fill: color-mix(in srgb, var(--s1) 14%, transparent); stroke: var(--s1); stroke-width: 1; }
+.cnav .navwin { fill: color-mix(in srgb, var(--s1) 8%, transparent); stroke: var(--s1); stroke-width: 1.5; }
 .cnav .navhandle { fill: var(--surface); stroke: var(--s1); stroke-width: 1.5; }
 .cnav:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
 .tip .era { margin-top: 6px; padding-top: 5px; border-top: 1px solid var(--border); color: var(--ink-2); font-size: 11px; line-height: 1.35; }
@@ -682,3 +693,27 @@ button.tile[aria-pressed="true"] { border-color: var(--s1); box-shadow: inset 0 
 .side.bull .ic { color: var(--div-up); }
 .side.mini p { margin: 4px 0 0; }
 .side h3 { font-size: 13px; margin: 12px 0 0; color: var(--ink-2); }
+
+/* ------------------------------------------------------------------ weekly report on the Reports page */
+.report-frame { display: block; width: 100%; height: 75vh; margin-top: 10px; border: 1px solid var(--border); border-radius: 8px; background: #fff; }
+
+/* ------------------------------------------------------------------ credit markets */
+.sides { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+.sides h3 { margin: 0 0 6px; }
+@media (max-width: 640px) { .sides { grid-template-columns: 1fr; } }
+.watchgroup + .watchgroup { margin-top: 20px; }
+.watchgroup h3, .histblock h3 { margin: 0 0 2px; }
+.watchgroup > p { margin: 0 0 8px; }
+.histblock + .histblock { margin-top: 18px; }
+
+/* ------------------------------------------------------------------ key dates: your names */
+.kdform { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.kdform input, .kdform select { height: 36px; padding: 0 10px; border: 1px solid var(--axis); border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
+.kdform input[type="text"] { width: 11em; text-transform: uppercase; }
+.chip .x { margin-left: 6px; font-weight: 700; color: var(--ink-2); }
+
+/* ------------------------------------------------------------------ all sections (phone More tab) */
+.menulist { display: grid; }
+.menulist a { display: block; padding: 11px 2px; border-bottom: 1px solid var(--border); color: var(--ink); text-decoration: none; }
+.menulist a:last-child { border-bottom: 0; }
+.menulist a:hover { color: var(--link); }

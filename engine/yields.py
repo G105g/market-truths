@@ -24,15 +24,21 @@ FRED_DAILY = [("2Y", "2-year Treasury note", "DGS2", "2 Yr", "1976-01-01"), ("20
 SHORT = {"TB3MS": "Monthly average (FRED TB3MS)", "GS5": "Monthly average (FRED GS5)", "GS10": "Monthly average (FRED GS10)",
          "GS20": "Monthly average (FRED GS20)", "LTGOVTBD": "Long-term Treasury composite, monthly average",
          "Long Interest Rate": "One figure a year, months filled in on a straight line"}
+# Before 1925 there was no 20- or 30-year Treasury yield series; the long-term government bond rate stands in
+LONG_GOVT = ("Before 1925, no 20- or 30-year yield series exists: this is the long-term US government bond rate from Robert "
+             "Shiller's data (Yale), one figure a year from Homer and Sylla's A History of Interest Rates, with the months "
+             "between filled in on a straight line")
 DEEP = {
     "3M": [("fred", "TB3MS", "Monthly average 3-month Treasury bill rate (Federal Reserve, FRED TB3MS)")],
     "5Y": [("fred", "GS5", "Monthly average 5-year Treasury yield (Federal Reserve, FRED GS5)")],
     "10Y": [("shiller", "Long Interest Rate", "Long-term interest rate from Robert Shiller's data (Yale): one figure a year from Homer and Sylla's "
                                               "A History of Interest Rates, mostly US government bond yields, with the months between filled in on a straight line"),
             ("fred", "GS10", "Monthly average 10-year Treasury yield (Federal Reserve, FRED GS10)")],
-    "20Y": [("fred", "LTGOVTBD", "Monthly average yield on Treasury bonds due in 10 years or more (Federal Reserve long-term composite, FRED LTGOVTBD)"),
+    "20Y": [("shiller", "Long Interest Rate", LONG_GOVT),
+            ("fred", "LTGOVTBD", "Monthly average yield on Treasury bonds due in 10 years or more (Federal Reserve long-term composite, FRED LTGOVTBD)"),
             ("fred", "GS20", "Monthly average 20-year Treasury yield (Federal Reserve, FRED GS20)")],
-    "30Y": [("fred", "LTGOVTBD", "Before the 30-year bond existed: monthly average yield on Treasury bonds due in 10 years or more (FRED LTGOVTBD)")],
+    "30Y": [("shiller", "Long Interest Rate", LONG_GOVT),
+            ("fred", "LTGOVTBD", "Before the 30-year bond existed: monthly average yield on Treasury bonds due in 10 years or more (FRED LTGOVTBD)")],
 }
 # Stretches with no daily data, filled with a monthly stand-in series in the monthly candles
 GAP_FILL = {"20Y": ("LTGOVTBD", "The Treasury published no 20-year yield from 1987 to September 1993; this stretch shows the monthly average "
@@ -50,7 +56,7 @@ def _num(v):
     return x if -1.0 < x < 30.0 else None
 
 
-def _chart(symbol: str, query: str) -> dict:
+def _chart(symbol: str, query: str, num=None) -> dict:
     url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol, safe='')}"
            f"?{query}&includePrePost=false&events=")
     d = fetch_json(url, timeout=45)
@@ -58,15 +64,16 @@ def _chart(symbol: str, query: str) -> dict:
     ts = r.get("timestamp") or []
     q = (((r.get("indicators") or {}).get("quote")) or [{}])[0]
     cols = [q.get(k) or [] for k in ("open", "high", "low", "close")]
+    num = num or _num
     bars = []
     for i, t in enumerate(ts):
-        o, hi, lo, c = (_num(col[i]) if i < len(col) else None for col in cols)
+        o, hi, lo, c = (num(col[i]) if i < len(col) else None for col in cols)
         if c is None or t is None:
             continue
         bars.append([int(t), o, hi, lo, c])
     meta = r.get("meta") or {}
     return {"bars": bars, "gmtoffset": meta.get("gmtoffset") or 0, "time": meta.get("regularMarketTime"),
-            "price": _num(meta.get("regularMarketPrice"))}
+            "price": num(meta.get("regularMarketPrice"))}
 
 
 def clean(bars: list[list], cap: float | None) -> list[list]:
@@ -150,14 +157,12 @@ def month_key(d: str):
     return d[:7]
 
 
-def _m(v: float) -> int:
-    return int(round(v * 1000))
-
-
-def encode_days(rows: list[list]) -> dict | None:
-    """Compact columns: day gaps, close changes and open/high/low offsets from the close, all in thousandths of a point."""
+def encode_days(rows: list[list], scale: int = 1000) -> dict | None:
+    """Compact columns: day gaps, close changes and open/high/low offsets from the close, in 1/scale of a point
+    (thousandths for yields; an encoding with another scale says so in "s")."""
     if not rows:
         return None
+    _m = lambda v: int(round(v * scale))  # noqa: E731
     dts, cs, os_, hs, ls = [], [], [], [], []
     prev_d, prev_c = dt.date.fromisoformat(rows[0][0]), 0
     for d, o, hi, lo, c in rows:
@@ -170,13 +175,17 @@ def encode_days(rows: list[list]) -> dict | None:
         os_.append(_m(o) - ci)
         hs.append(_m(hi) - ci)
         ls.append(_m(lo) - ci)
-    return {"d0": rows[0][0], "dt": dts, "c": cs, "o": os_, "h": hs, "l": ls}
+    out = {"d0": rows[0][0], "dt": dts, "c": cs, "o": os_, "h": hs, "l": ls}
+    if scale != 1000:
+        out["s"] = scale
+    return out
 
 
-def encode_intraday(bars: list[list]) -> dict | None:
+def encode_intraday(bars: list[list], scale: int = 1000) -> dict | None:
     """Same idea for intraday bars, with minutes since 1970 (UTC)."""
     if not bars:
         return None
+    _m = lambda v: int(round(v * scale))  # noqa: E731
     dms, cs, os_, hs, ls = [], [], [], [], []
     prev_m, prev_c = bars[0][0] // 60, 0
     for t, o, hi, lo, c in bars:
@@ -189,16 +198,19 @@ def encode_intraday(bars: list[list]) -> dict | None:
         os_.append(_m(o) - ci)
         hs.append(_m(hi) - ci)
         ls.append(_m(lo) - ci)
-    return {"m0": bars[0][0] // 60, "dm": dms, "c": cs, "o": os_, "h": hs, "l": ls}
+    out = {"m0": bars[0][0] // 60, "dm": dms, "c": cs, "o": os_, "h": hs, "l": ls}
+    if scale != 1000:
+        out["s"] = scale
+    return out
 
 
 def decode_days(enc: dict) -> list[list]:
     """Inverse of encode_days (used by the tests and the weekly report)."""
-    out, day, c = [], dt.date.fromisoformat(enc["d0"]), 0
+    out, day, c, k = [], dt.date.fromisoformat(enc["d0"]), 0, enc.get("s", 1000)
     for i in range(len(enc["dt"])):
         day += dt.timedelta(days=enc["dt"][i])
         c += enc["c"][i]
-        out.append([day.isoformat(), (c + enc["o"][i]) / 1000, (c + enc["h"][i]) / 1000, (c + enc["l"][i]) / 1000, c / 1000])
+        out.append([day.isoformat(), (c + enc["o"][i]) / k, (c + enc["h"][i]) / k, (c + enc["l"][i]) / k, c / k])
     return out
 
 
@@ -257,7 +269,7 @@ def quote(days: list[list], i5: list[list], symbol_time: int | None) -> dict:
     }
 
 
-def tiers(days: list[list], deep: list[list] | None = None, fill: list[list] | None = None) -> dict:
+def tiers(days: list[list], deep: list[list] | None = None, fill: list[list] | None = None, scale: int = 1000) -> dict:
     """Daily candles for the last few years, weekly from the first daily value, and monthly from the oldest record.
     `deep` (older monthly values) goes in front of the monthly candles; `fill` (monthly values) fills gaps in them.
     Where two records meet, the later one opens at the earlier one's last value, so the join has no jump."""
@@ -274,7 +286,7 @@ def tiers(days: list[list], deep: list[list] | None = None, fill: list[list] | N
             o, c = rows[i - 1][4], rows[i][4]
             d, _, hi, lo, _ = rows[i]
             rows[i] = [d, o, max(hi, o, c), min(lo, o, c), c]
-    return {"d": encode_days(daily), "w": encode_days(aggregate(days, week_key)), "m": encode_days(rows)}
+    return {"d": encode_days(daily, scale), "w": encode_days(aggregate(days, week_key), scale), "m": encode_days(rows, scale)}
 
 
 def deep_history(key: str, before: str, fetched: dict) -> tuple[list[list], list[list]]:

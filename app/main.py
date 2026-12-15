@@ -29,14 +29,15 @@ else:
     BUNDLE = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(BUNDLE))
 
-from engine import __version__, build as engine_build, config, pace  # noqa: E402
-from engine.util import utcnow  # noqa: E402
+from engine import __version__, build as engine_build, config, pace, weekly  # noqa: E402
+from engine.util import parse_iso, to_et, utcnow  # noqa: E402
 
 SITE = BUNDLE / "site"
 HOME = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "MarketTruths"
 DATA = HOME / "data"
 CACHE = HOME / "cache"
 SETTINGS = HOME / "settings.json"
+REPORTS = DATA / "reports"  # the Week in Review, served at /data/reports/
 DEFAULTS = {"refresh_every": pace.DEFAULT, "sec_contact": ""}  # refresh_every: minutes while US markets are open
 
 log = logging.getLogger("market-truths")
@@ -172,6 +173,8 @@ class Refresher:
                     log.info("refresh with problems: %s", json.dumps(summary, default=str))
                 else:
                     log.info("refreshed in %.1fs (pace %g min; wrote %s)", time.time() - t0, every, ", ".join(summary.get("written", [])))
+                if report_due():
+                    write_report()
             except Exception as e:  # noqa: BLE001 - the window must keep working on a bad run
                 log.exception("build failed")
                 self.last = {"ok": False, "at": time.time(), "error": f"{type(e).__name__}: {e}"}
@@ -187,6 +190,31 @@ class Refresher:
                 log.exception("refresh loop")
             self.wake.wait(timeout=5)
             self.wake.clear()
+
+
+def report_due(now=None) -> bool:
+    """The latest Week in Review is rebuilt once a day, and once more after the US market close (4:30 p.m. ET)
+    so the day's closing numbers are in it."""
+    now_et = to_et(now or utcnow())
+    try:
+        idx = json.loads((REPORTS / "index.json").read_text(encoding="utf-8"))
+        built = to_et(parse_iso(idx["latest"]["built"]))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return True
+    if built.date() != now_et.date():
+        return True
+    close = now_et.replace(hour=16, minute=30, second=0, microsecond=0)
+    return now_et >= close > built
+
+
+def write_report():
+    """Builds the latest report (and, on a weekend, that week's final copy) from the data just written."""
+    try:
+        t0 = time.time()
+        entry = weekly.run(DATA, CACHE, REPORTS, pdf=True, rolling=True)
+        log.info("weekly report written in %.1fs (%s%s)", time.time() - t0, entry.get("title"), ", with PDF" if entry.get("pdf") else "")
+    except Exception:  # noqa: BLE001 - a report problem must never stop the data refresh
+        log.exception("weekly report failed")
 
 
 # ---------------------------------------------------------------- API for the page (window.pywebview.api)

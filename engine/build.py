@@ -20,7 +20,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import __version__, config, earnings, events, filings, lens, newsproc, odds, pace, scoreboard, sources, yields
+from . import __version__, config, credit, earnings, events, filings, indexes, lens, newsproc, odds, pace, scoreboard, sources, yields
 from . import compute as C
 from .util import Cache, Health, iso, parse_iso, to_et, utcnow
 
@@ -121,6 +121,12 @@ def cftc_summary(cftc: dict) -> list[dict]:
     return out
 
 
+def pyears(s: dict) -> str:
+    """The span a percentile covers: "10 years", or less where the source keeps less history."""
+    y = s.get("pct_years")
+    return "10 years" if not y or y >= 9.5 else f"{max(1, round(y))} years"
+
+
 def failures_table(fdic: dict, today: dt.date) -> list[dict]:
     det = (fdic or {}).get("details") or {}
     out = []
@@ -195,7 +201,7 @@ def lens_rows(series, markets, baskets, failures, eqgdp, today, fred_rows, shill
         elif live == "credit" and series.get("BAMLH0A0HYM2", {}).get("value") is not None:
             hy = series["BAMLH0A0HYM2"]
             biz = markets.get("BIZD", {}).get("off_peak")
-            now = (f"High-yield spread {hy['value']:.2f} pt ({hy['pct10']:.0f}th percentile of 10 years)"
+            now = (f"High-yield spread {hy['value']:.2f} pt ({hy['pct10']:.0f}th percentile of {pyears(hy)})"
                    + (f"; the BDC fund BIZD is {abs(biz):.0f}% below its peak." if biz is not None else "."))
             is_live = True
         rows.append({"theme": theme, "then": then, "now": now, "live": is_live})
@@ -275,7 +281,7 @@ def tiles(series, markets, failures, tone, today, fred_rows, vol):
                 t.update(value=num(s.get("value"), 1, unit="%"), sub=f"{num(s.get('chg'), 1, True, ' pt')} vs {mon(s.get('prev_date'))}")
             else:
                 t.update(value=num(s.get("value"), 2, unit=" pt" if s["unit"] == "pt" else "%"),
-                         sub=f"{num(s.get('chg'), 2, True, ' pt')} since {md(s.get('prev_date'))}; {ordinal(s.get('pct10'))} percentile of 10 years")
+                         sub=f"{num(s.get('chg'), 2, True, ' pt')} since {md(s.get('prev_date'))}; {ordinal(s.get('pct10'))} percentile of {pyears(s)}")
             t.update(date=s.get("date"), period=mon(s.get("date")) if s["freq"] in ("M", "Q") else None, src="FRED",
                      url=s.get("url"), stale=s.get("stale"))
         elif key in markets:
@@ -477,11 +483,21 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
             except Exception as e:  # noqa: BLE001 - one broken source must not stop the build
                 health.record(k, False, 0, f"crashed: {type(e).__name__}: {e}")
                 R[k] = None
-    try:
-        ylds = yields.load(cache, health, (R["treasury"] or {}).get("curve") or [], force, pace.live_ttl(every), pace.slow_ttl(every))
-    except Exception as e:  # noqa: BLE001 - the yields page is optional; the rest of the build goes on
-        health.record("Yahoo Finance (Treasury yields)", False, 0, f"crashed: {type(e).__name__}: {e}")
-        ylds = None
+    with ThreadPoolExecutor(max_workers=2) as ex:  # both need results from above; they run side by side
+        fy = ex.submit(yields.load, cache, health, (R["treasury"] or {}).get("curve") or [], force, pace.live_ttl(every),
+                       pace.slow_ttl(every))
+        fi = ex.submit(indexes.load, cache, health, (R["history"] or {}).get("shiller"), force, pace.live_ttl(every),
+                       pace.slow_ttl(every))
+        try:
+            ylds = fy.result()
+        except Exception as e:  # noqa: BLE001 - the yields page is optional; the rest of the build goes on
+            health.record("Yahoo Finance (Treasury yields)", False, 0, f"crashed: {type(e).__name__}: {e}")
+            ylds = None
+        try:
+            idx = fi.result()
+        except Exception as e:  # noqa: BLE001 - the indices page is optional too
+            health.record("Yahoo Finance (index history)", False, 0, f"crashed: {type(e).__name__}: {e}")
+            idx = None
     log(f"fetched in {time.time() - t0:.1f}s")
 
     fred_rows, fred_stale = R["fred"] or ({}, {})
@@ -555,7 +571,7 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
     earn_rows = earnings.plan(today, R["sec"] or {})
     auctions = R["auctions"] or {"upcoming": [], "recent": []}
     cal = events.build_calendar(R["fomc"] or [], R["bea"] or [], today, fedcal=R["fedcal"] or [], auctions=auctions, earn_rows=earn_rows)
-    for c in (ylds or {}).get("checks", []):
+    for c in (ylds or {}).get("checks", []) + (idx or {}).get("checks", []):
         health.check(c["name"], c["ok"], c["detail"])
     if ylds:
         ylds["auctions"] = {"upcoming": auctions["upcoming"], "recent": auctions["recent"][:16]}
@@ -607,6 +623,7 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
         "filings": sec,
         "calendar": cal,
         "earnings": earn_rows,
+        "credit_hist": credit.outlook(((R["history"] or {}).get("fred")) or {}),
         "yields_live": {k: {"name": v["name"], **{x: v["q"].get(x) for x in ("last", "chg_bp", "session", "time", "high_since", "low_since")}}
                         for k, v in ((ylds or {}).get("tenors") or {}).items() if v.get("q")},
         "lens": lens_rows(series, markets, baskets, failures, eqgdp, today, fred_rows, (R["history"] or {}).get("shiller")),
@@ -620,7 +637,8 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
     charts_macro = {"fred": {}, "cboe": {k: C.thin(C.window(v, v[-1][0], 10), 520) for k, v in cboe.items() if v},
                     "equity_gdp": (eqgdp or {}).get("rows", []),
                     "cftc": {c["code"]: {"lev": c["lev_rows"], "am": c["am_rows"]} for c in cftc},
-                    "debt": [r for r in fiscal.get("debt", [])[::-1]][-300:]}
+                    "debt": [r for r in fiscal.get("debt", [])[::-1]][-300:],
+                    "credit_long": {k: credit.chart_rows(((R["history"] or {}).get("fred")) or {}, k) for k in credit.SERIES}}
     for k, s in series.items():
         h = s.get("_hist")
         if not h:
@@ -638,6 +656,7 @@ def build(out_dir: str, cache_dir: str, sec_contact: str | None = None, force: b
     parts = {"charts_macro": charts_macro, "charts_markets": charts_markets, "news": news,
              "odds": odds_data or {"available": False, "built": iso(now)},
              "yields": ylds or {"available": False, "built": iso(now)},
+             "indexes": idx if idx and idx.get("indexes") else {"available": False, "built": iso(now)},
              "lens": lens_data or {"available": False, "built": iso(now)}}
     for name, obj in parts.items():
         if name in ("odds", "lens") and not (odds_new if name == "odds" else lens_new):

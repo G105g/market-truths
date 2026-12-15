@@ -1,6 +1,6 @@
 /* Market Truths service worker: the app shell works offline; data is network-first with the last copy as fallback. */
 'use strict';
-const VERSION = 'mt-1.1.0';
+const VERSION = 'mt-1.2.0';
 const SHELL = ['./', 'index.html', 'css/app.css', 'js/core.js', 'js/charts.js', 'js/pages.js', 'js/app.js', 'manifest.webmanifest',
   'icons/favicon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/qr.svg'];
 

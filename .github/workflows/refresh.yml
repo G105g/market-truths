@@ -70,6 +70,10 @@ jobs:
         run: |
           if [ -d reports ]; then mkdir -p site/reports && cp -R reports/. site/reports/; fi
 
+      - name: Write the latest Week in Review (rebuilt with every update; PDF via the runner's Chrome)
+        continue-on-error: true
+        run: python -m engine.weekly --data site/data --cache cache --out site/reports --rolling
+
       - uses: actions/configure-pages@v6
 
       - uses: actions/upload-pages-artifact@v5

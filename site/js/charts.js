@@ -21,6 +21,25 @@
   }
   MT.chart.niceTicks = niceTicks;
 
+  /** Ticks for a log scale: 1-2-5 (or 1-3, or powers of ten) times powers of ten; plain ticks when the range is narrow. */
+  function logTicks(lo, hi, want) {
+    if (hi / lo < 4) {
+      const nt = niceTicks(lo, hi, want);
+      return { ticks: nt.ticks.filter((t) => t >= lo && t <= hi), step: nt.step };
+    }
+    const make = (ms) => {
+      const r = [];
+      for (let e = Math.floor(Math.log10(lo)); e <= Math.ceil(Math.log10(hi)); e++) {
+        for (const m of ms) { const v = +(m * Math.pow(10, e)).toPrecision(6); if (v >= lo && v <= hi) r.push(v); }
+      }
+      return r;
+    };
+    for (const ms of [[1, 2, 5], [1, 3], [1]]) { const r = make(ms); if (r.length <= want + 2) return { ticks: r, step: Math.min(...r) }; }
+    const r = make([1]), k = Math.ceil(r.length / (want + 1));
+    const t = r.filter((_, i) => i % k === 0);
+    return { ticks: t, step: Math.min(...t) };
+  }
+
   const ms = (d) => Date.parse(String(d).slice(0, 10) + 'T00:00:00Z');
   const textW = (s, px = 11) => String(s).length * px * 0.58;
 
@@ -527,17 +546,18 @@
     return { y: d.getUTCFullYear(), mo: d.getUTCMonth(), d: d.getUTCDate(), h: 0, mi: 0, wd: WD[d.getUTCDay()] };
   }
 
-  /** Decode the engine's compact columns: day or minute gaps, close changes and offsets, in thousandths of a point. */
+  /** Decode the engine's compact columns: day or minute gaps, close changes and offsets, in 1/s of a point
+   *  (s is 1000 for yields, 100 for index points). */
   MT.decodeBars = function (enc) {
     if (!enc) return [];
-    const intraday = enc.m0 != null;
+    const intraday = enc.m0 != null, k = enc.s || 1000;
     const gaps = intraday ? enc.dm : enc.dt;
     let m = intraday ? enc.m0 : Date.parse(enc.d0 + 'T00:00:00Z') / 60000, c = 0;
     const out = new Array(gaps.length);
     for (let i = 0; i < gaps.length; i++) {
       m += intraday ? gaps[i] : gaps[i] * 1440;
       c += enc.c[i];
-      out[i] = { t: m * 60000, o: (c + enc.o[i]) / 1000, h: (c + enc.h[i]) / 1000, l: (c + enc.l[i]) / 1000, c: c / 1000 };
+      out[i] = { t: m * 60000, o: (c + enc.o[i]) / k, h: (c + enc.h[i]) / k, l: (c + enc.l[i]) / k, c: c / k };
     }
     return out;
   };
@@ -685,20 +705,23 @@
 
   /** Overview strip: the whole history as a thin line, with the window as a box you can drag, resize or move by keyboard. */
   function makeNav(nav, o) {
-    // o: {line: [{t, c}], start, end, win (array, shared), minSpan(t), clamp(a, b), changed(final)}
+    // o: {line: [{t, c}], start, end, win (array, shared), minSpan(t), clamp(a, b), changed(final), log?}
     let NX = null, NXinv = null, drag = null, svgEl = null;
     function draw() {
       const W = nav.clientWidth;
       if (!W || !o.line.length) return;
-      const H = 46, pad = 2, lh = 30, win = o.win;
+      const H = 66, pad = 2, lh = 48, win = o.win;
       const span = o.end - o.start || 1;
       NX = (t) => pad + (t - o.start) / span * (W - 2 * pad);
       NXinv = (x) => o.start + (x - pad) / (W - 2 * pad) * span;
       let lo = Infinity, hi = -Infinity;
       for (const b of o.line) { if (b.c < lo) lo = b.c; if (b.c > hi) hi = b.c; }
-      const NY = (v) => 4 + (hi - v) / ((hi - lo) || 1) * (lh - 6);
+      const lg = o.log && lo > 0, f = (v) => (lg ? Math.log(v) : v);
+      const NY = (v) => 5 + (f(hi) - f(v)) / ((f(hi) - f(lo)) || 1) * (lh - 8);
       const g = svg('svg', { viewBox: `0 0 ${W} ${H}`, height: H, 'aria-hidden': 'true', focusable: 'false' });
-      g.append(svg('path', { class: 'navline', d: o.line.map((b, i) => `${i ? 'L' : 'M'}${NX(b.t).toFixed(1)},${NY(b.c).toFixed(1)}`).join('') }));
+      const pts = o.line.map((b) => `${NX(b.t).toFixed(1)},${NY(b.c).toFixed(1)}`);
+      g.append(svg('path', { class: 'navarea', d: `M${NX(o.line[0].t).toFixed(1)},${lh}L${pts.join('L')}L${NX(o.line[o.line.length - 1].t).toFixed(1)},${lh}Z` }));
+      g.append(svg('path', { class: 'navline', d: 'M' + pts.join('L') }));
       g.append(svg('line', { class: 'axisline', x1: 0, x2: W, y1: lh + 0.5, y2: lh + 0.5 }));
       const y0 = new Date(o.start).getUTCFullYear(), y1 = new Date(o.end).getUTCFullYear();
       const every = [1, 2, 5, 10, 20, 25, 50].find((s) => (y1 - y0) / s <= Math.max(2, Math.floor(W / 64))) || 50;
@@ -710,9 +733,14 @@
       }
       let x0 = NX(win[0]), x1 = NX(win[1]);
       if (x1 - x0 < 6) { const m = (x0 + x1) / 2; x0 = Math.max(0, m - 3); x1 = Math.min(W, x0 + 6); }
-      g.append(svg('rect', { class: 'navwin', x: x0, y: 1, width: Math.max(6, x1 - x0), height: lh - 1, rx: 3 }));
-      g.append(svg('rect', { class: 'navhandle', x: x0 - 3, y: 8, width: 6, height: lh - 16, rx: 2 }));
-      g.append(svg('rect', { class: 'navhandle', x: x1 - 3, y: 8, width: 6, height: lh - 16, rx: 2 }));
+      // everything outside the window is dimmed, so the part on the chart above stands out
+      g.append(svg('rect', { class: 'navmask', x: 0, y: 0, width: Math.max(0, x0), height: lh }));
+      g.append(svg('rect', { class: 'navmask', x: x1, y: 0, width: Math.max(0, W - x1), height: lh }));
+      g.append(svg('rect', { class: 'navwin', x: x0, y: 0.5, width: Math.max(6, x1 - x0), height: lh - 1, rx: 2 }));
+      for (const x of [x0, x1]) {
+        g.append(svg('rect', { class: 'navhandle', x: x - 5, y: lh / 2 - 12, width: 10, height: 24, rx: 3 }));
+        g.append(svg('path', { class: 'navgrip', d: `M${(x - 1.5).toFixed(1)},${lh / 2 - 6}v12M${(x + 1.5).toFixed(1)},${lh / 2 - 6}v12` }));
+      }
       if (svgEl) svgEl.replaceWith(g); else nav.append(g);
       svgEl = g;
       nav.setAttribute('aria-valuetext', `${new Date(win[0]).toISOString().slice(0, 10)} to ${new Date(win[1]).toISOString().slice(0, 10)}`);
@@ -722,7 +750,7 @@
       if (!NX) return;
       const win = o.win, px = e.clientX - nav.getBoundingClientRect().left;
       const x0 = NX(win[0]), x1 = NX(win[1]);
-      let kind = Math.abs(px - x0) <= 9 && x1 - x0 > 14 ? 'l' : Math.abs(px - x1) <= 9 ? 'r' : (px > x0 && px < x1) ? 'pan' : 'jump';
+      let kind = Math.abs(px - x0) <= 12 && x1 - x0 > 20 ? 'l' : Math.abs(px - x1) <= 12 ? 'r' : (px > x0 && px < x1) ? 'pan' : 'jump';
       if (kind === 'jump') {
         const span = win[1] - win[0], t = NXinv(px);
         set(t - span / 2, t + span / 2, false);
@@ -753,6 +781,25 @@
       else if (k === 'End') { e.preventDefault(); set(o.end - span, o.end, true); }
     });
     return { draw };
+  }
+
+  /**
+   * Zoom out and zoom in buttons. A window that ends at the latest data keeps the latest data in view; otherwise the
+   * zoom is around the middle of the window. o: {win, clamp, minSpan, end, changed()}
+   */
+  function zoomButtons(o) {
+    const go = (f) => {
+      const w = o.win, span = w[1] - w[0], c = (w[0] + w[1]) / 2;
+      const s = Math.max(span * f, o.minSpan(c));
+      const atEnd = o.end - w[1] < span * 0.02;
+      const n = atEnd ? o.clamp(o.end - s, o.end) : o.clamp(c - s / 2, c + s / 2);
+      if (n[0] === w[0] && n[1] === w[1]) return;
+      w[0] = n[0]; w[1] = n[1];
+      o.changed();
+    };
+    return h('div', { class: 'zoombtns', role: 'group', 'aria-label': 'Zoom' },
+      h('button', { type: 'button', class: 'zb', title: 'Zoom out: show more time', 'aria-label': 'Zoom out', onclick: () => go(1 / 0.6) }, '\u2212'),
+      h('button', { type: 'button', class: 'zb', title: 'Zoom in: show less time', 'aria-label': 'Zoom in', onclick: () => go(0.6) }, '+'));
   }
 
   function clampTo(start, end) {
@@ -835,7 +882,9 @@
   /**
    * One yield as candlesticks (or a close line) over a time window, with the overview strip below.
    * cfg: {tiers (encoded), name, fmt(v), axisFmt(v, dp), window: [t0, t1], mode: 'candles'|'line', eras?, gaps?: [[ms, ms]],
-   *       onWindow?([t0, t1]), height?}
+   *       onWindow?([t0, t1]), height?, change?(close, prevClose) -> text, scale?: 'lin'|'log'|'auto', onScale?(isLog),
+   *       upText?, downText?}
+   * scale 'auto' uses a log scale when the window spans more than 15 years, so early history is not flattened.
    */
   MT.chart.candles = function (cfg) {
     const T = MT.prepTiers(cfg.tiers);
@@ -846,26 +895,27 @@
     const afmt = cfg.axisFmt || ((v, dp) => fmt.n(v, dp) + '%');
     const clamp = clampTo(T.start, T.end);
     const win = clamp(...(cfg.window || [T.start, T.end]));
-    let mode = cfg.mode || 'candles';
+    let mode = cfg.mode || 'candles', scale = cfg.scale || 'lin', wasLog = null;
 
     const wrap = h('div', { class: 'chartwrap candles' });
     const info = h('div', { class: 'cinfo', 'aria-live': 'polite' });
     const box = h('div', { class: 'chart', tabindex: '0', role: 'img' });
     const tip = h('div', { class: 'tip', hidden: true });
     box.append(tip);
-    const nav = h('div', { class: 'cnav', tabindex: '0', role: 'group', 'aria-label': 'Overview of the whole history. Drag the box, or use the arrow keys to move it and plus or minus to zoom.' });
-    wrap.append(info, box, nav);
+    const nav = h('div', { class: 'cnav', tabindex: '0', role: 'group', 'aria-label': 'Overview of the whole history. Drag the box or its edges, or use the arrow keys to move it and plus or minus to zoom.' });
 
     let cur = null, state = null, idx = -1, svgEl = null, raf = 0;
     const minSpan = (a) => (a >= dailyStart ? 14 : 182) * DAY;
-    const N = makeNav(nav, { line: navLine, start: T.start, end: T.end, win, minSpan, clamp,
+    const N = makeNav(nav, { line: navLine, start: T.start, end: T.end, win, minSpan, clamp, log: scale !== 'lin',
       changed: (final) => { soon(); if (final && cfg.onWindow) cfg.onWindow(win.slice()); } });
+    const zb = zoomButtons({ win, clamp, minSpan, end: T.end, changed: () => { idx = -1; soon(); if (cfg.onWindow) cfg.onWindow(win.slice()); } });
+    wrap.append(h('div', { class: 'chead' }, info, zb), box, nav);
 
     function render() {
       const W = box.clientWidth;
       if (!W) return;
-      const H = cfg.height || (W < 520 ? 240 : 300);
-      const top = 10, bottom = 24, right = 62;
+      const H = cfg.height || (W < 520 ? 250 : W < 900 ? 320 : 380);
+      const top = 10, bottom = 24, right = Math.max(62, textW(vfmt(T.d.length ? T.d[T.d.length - 1].c : 0), 12) + 18);
       const maxBars = Math.max(16, Math.floor((W - 110) / (mode === 'line' ? 0.5 : 3.2)));
       cur = pickBars(T, win[0], win[1], maxBars, gaps);
       const bars = cur.bars, n = bars.length;
@@ -882,15 +932,25 @@
         if (a < lo) lo = a;
         if (z > hi) hi = z;
       }
-      const pad = (hi - lo) * 0.06 || 0.05;
-      // padding never pushes the axis below zero when every value is at or above it
-      const nt = niceTicks(lo >= 0 ? Math.max(0, lo - pad) : lo - pad, hi + pad, H < 260 ? 4 : 5);
+      const isLog = lo > 0 && (scale === 'log' || (scale === 'auto' && win[1] - win[0] > 15 * 365.25 * DAY));
+      if (isLog !== wasLog) { wasLog = isLog; if (cfg.onScale) cfg.onScale(isLog); }
+      let nt, Y;
+      if (isLog) {
+        const L0 = Math.log(lo), L1 = Math.log(hi), lp = (L1 - L0) * 0.05 || 0.01;
+        const a = L0 - lp, b = L1 + lp;
+        nt = logTicks(Math.exp(a), Math.exp(b), H < 260 ? 4 : 6);
+        Y = (v) => top + (b - Math.log(Math.max(v, 1e-9))) / (b - a) * (H - top - bottom);
+      } else {
+        const pad = (hi - lo) * 0.06 || 0.05;
+        // padding never pushes the axis below zero when every value is at or above it
+        nt = niceTicks(lo >= 0 ? Math.max(0, lo - pad) : lo - pad, hi + pad, H < 260 ? 4 : 5);
+        Y = (v) => top + (nt.hi - v) / (nt.hi - nt.lo) * (H - top - bottom);
+      }
       const dp = nt.step >= 1 ? 0 : nt.step >= 0.1 ? 1 : 2;
       const left = Math.max(...nt.ticks.map((t) => textW(afmt(t, dp)))) + 10;
       const pw = Math.max(60, W - left - right), ph = H - top - bottom;
       const slot = pw / n;
       const X = (i) => left + (i + 0.5) * slot;
-      const Y = (v) => top + (nt.hi - v) / (nt.hi - nt.lo) * ph;
       state = { X, Y, left, pw, top, ph, slot, n };
 
       const g = svg('svg', { viewBox: `0 0 ${W} ${H}`, height: H, 'aria-hidden': 'true', focusable: 'false' });
@@ -938,7 +998,7 @@
       if (svgEl) svgEl.replaceWith(g); else box.prepend(g);
       svgEl = g;
       const first = barLabel(bars[0], cur.def), last = barLabel(lb, cur.def);
-      info.textContent = `${cur.name} ${mode === 'line' ? 'closes' : 'candles'} · ${first} to ${last} · ${n.toLocaleString()} ${mode === 'line' ? 'points' : 'candles'}`;
+      info.textContent = `${cur.name} ${mode === 'line' ? 'closes' : 'candles'} · ${first} to ${last} · ${n.toLocaleString()} ${mode === 'line' ? 'points' : 'candles'}${isLog ? ' · log scale' : ''}`;
       box.setAttribute('aria-label', `${cfg.name}: ${cur.name.toLowerCase()} ${mode === 'line' ? 'closes' : 'candles'} from ${first} to ${last}. Latest ${lt}. Use the arrow keys to read each one.`);
       if (idx >= 0) show(Math.min(idx, n - 1)); else hideTip();
       N.draw();
@@ -953,12 +1013,13 @@
       state.xh.setAttribute('x1', px); state.xh.setAttribute('x2', px); state.xh.setAttribute('visibility', 'visible');
       const prev = idx > 0 ? cur.bars[idx - 1] : cur.prev;
       const ch = prev ? (b.c - prev.c) * 100 : null;
+      const chText = !prev ? null : cfg.change ? cfg.change(b.c, prev.c) : `${ch > 0 ? '+' : ch < 0 ? '−' : ''}${fmt.n(Math.abs(ch), 1)} bp`;
       MT.clear(tip);
       tip.append(h('div', { class: 't' }, barLabel(b, cur.def)));
       const row = (k, v) => h('div', { class: 'row' }, h('span', { class: 'n k' }, k), h('strong', null, v));
       if (mode === 'line') tip.append(row('Close', vfmt(b.c)));
       else tip.append(row('Open', vfmt(b.o)), row('High', vfmt(b.h)), row('Low', vfmt(b.l)), row('Close', vfmt(b.c)));
-      if (ch != null) tip.append(row('Change', `${ch > 0 ? '+' : ch < 0 ? '−' : ''}${fmt.n(Math.abs(ch), 1)} bp`));
+      if (chText) tip.append(row('Change', chText));
       const era = eraAt(cfg.eras, b.t);
       if (era) tip.append(h('div', { class: 'era' }, era[3] || era[2]));
       tip.hidden = false;
@@ -1020,6 +1081,7 @@
       el: wrap,
       setWindow(a, b) { const c = clamp(a, b); win[0] = c[0]; win[1] = c[1]; idx = -1; soon(); },
       setMode(m) { mode = m; idx = -1; soon(); },
+      setScale(sc) { scale = sc; idx = -1; soon(); },
       extent: () => [T.start, T.end],
     };
   };
@@ -1044,19 +1106,20 @@
     const box = h('div', { class: 'chart', tabindex: '0', role: 'img' });
     const tip = h('div', { class: 'tip', hidden: true });
     box.append(tip);
-    const nav = h('div', { class: 'cnav', tabindex: '0', role: 'group', 'aria-label': 'Overview of the whole history. Drag the box, or use the arrow keys to move it and plus or minus to zoom.' });
-    wrap.append(legend, info, box, nav);
+    const nav = h('div', { class: 'cnav', tabindex: '0', role: 'group', 'aria-label': 'Overview of the whole history. Drag the box or its edges, or use the arrow keys to move it and plus or minus to zoom.' });
     let state = null, idx = -1, svgEl = null, raf = 0, lines = [], times = [], def = null;
     const dailyStart = Math.max(...S.map((s) => s.T.d.length ? s.T.d[0].t : Infinity).filter(isFinite), 0) || Infinity;
     const minSpan = (a) => (a >= dailyStart ? 14 : 182) * DAY;
     const N = makeNav(nav, { line: longest.T.m, start, end, win, minSpan, clamp,
       changed: (final) => { soon(); if (final && cfg.onWindow) cfg.onWindow(win.slice()); } });
+    const zb = zoomButtons({ win, clamp, minSpan, end, changed: () => { idx = -1; soon(); if (cfg.onWindow) cfg.onWindow(win.slice()); } });
+    wrap.append(legend, h('div', { class: 'chead' }, info, zb), box, nav);
     const keyEl = (s) => h('i', { class: `key c${s.slot}${s.dash ? ' dash' : ''}`, 'aria-hidden': 'true' });
 
     function render() {
       const W = box.clientWidth;
       if (!W) return;
-      const H = cfg.height || (W < 520 ? 240 : 300);
+      const H = cfg.height || (W < 520 ? 250 : W < 900 ? 320 : 380);
       const maxBars = Math.max(30, Math.floor((W - 120) * 1.5));
       // the longest record that has data here sets the spacing
       let pick = null;

@@ -89,6 +89,16 @@ def window(rows: list[list], end: str, years: float) -> list[list]:
     return rows[lo:hi]
 
 
+def pct_span(rows: list[list], years: float = 10) -> float | None:
+    """How many years the percentile window really covers (some FRED series keep only three years)."""
+    if not rows:
+        return None
+    w = window(rows, rows[-1][0], years)
+    if len(w) < 12:
+        return None
+    return round((day(w[-1][0]) - day(w[0][0])).days / 365.25, 1)
+
+
 def percentile(rows: list[list], years: float = 10) -> float | None:
     """Percentile rank (0-100) of the last value among the last N years of values."""
     if not rows:
@@ -183,6 +193,7 @@ def fred_stats(s: config.Series, rows: list[list], today: dt.date, stale_fetch: 
         })
         hist = rows
     out["prev_date"] = rows[-2][0] if len(rows) > 1 else None
+    out["pct_years"] = pct_span(hist) if out.get("pct10") is not None else None
     out["_hist"] = hist
     return out
 

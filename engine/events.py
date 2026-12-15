@@ -113,8 +113,8 @@ def fed_events(raw: list[dict]) -> list[dict]:
                 day = dt.date(int(month[:4]), int(month[5:7]), d)
             except ValueError:
                 continue
-            out.append({**item, "date": day.isoformat(), "time": hhmm, "source": "Federal Reserve",
-                        "url": e.get("link") if (e.get("link") or "").startswith("https://www.federalreserve.gov/") else FED_CAL_URL})
+            # every Fed date links to the Fed's own calendar of events
+            out.append({**item, "date": day.isoformat(), "time": hhmm, "source": "Federal Reserve", "url": FED_CAL_URL})
     return out
 
 
@@ -135,8 +135,7 @@ def build_calendar(fomc: list[dict], bea: list[dict], today: dt.date, past_days:
 
     for m in fomc:
         add(m["end"], "14:00", "Fed rate decision" + (" with new projections" if m["sep"] else ""), "fed", 3,
-            "Federal Reserve", "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
-            f"Meeting {m['start']} to {m['end']}; press conference 2:30 p.m. ET")
+            "Federal Reserve", FED_CAL_URL, f"Meeting {m['start']} to {m['end']}; press conference 2:30 p.m. ET", decision=True)
     for e in fed_events(fedcal or []):
         add(e["date"], e["time"], e["title"], e["kind"], e["importance"], e["source"], e["url"], e["note"])
     # minutes come three weeks after each decision and the Beige Book two weeks before it (Fed practice)
@@ -146,12 +145,11 @@ def build_calendar(fomc: list[dict], bea: list[dict], today: dt.date, past_days:
         def near(title, day, gap=7):
             return any(e["title"] == title and abs((dt.date.fromisoformat(e["date"]) - day).days) <= gap for e in ev)
         if not near("Fed meeting minutes", mins):
-            add(mins.isoformat(), "14:00", "Fed meeting minutes", "fed", 2, "Federal Reserve",
-                "https://www.federalreserve.gov/monetarypolicy/fomcminutes.htm",
+            add(mins.isoformat(), "14:00", "Fed meeting minutes", "fed", 2, "Federal Reserve", FED_CAL_URL,
                 f"Meeting of {m['start']} to {m['end']}; minutes are released three weeks after each decision")
         if not near("Beige Book (Fed survey of regional business conditions)", beige):
             add(beige.isoformat(), "14:00", "Beige Book (Fed survey of regional business conditions)", "fed", 2, "Federal Reserve",
-                "https://www.federalreserve.gov/monetarypolicy/beige-book-default.htm", "Published two weeks before each Fed meeting")
+                FED_CAL_URL, "Published two weeks before each Fed meeting")
     for key, (name, hhmm, rows) in config.BLS_SCHEDULE.items():
         imp = 3 if key in ("CPI", "JOBS") else 2
         url = {"CPI": "https://www.bls.gov/cpi/", "JOBS": "https://www.bls.gov/ces/", "JOLTS": "https://www.bls.gov/jlt/",

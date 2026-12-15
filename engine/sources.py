@@ -9,6 +9,7 @@ import io
 import json
 import re
 import urllib.parse
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 from . import config, newsproc
@@ -111,8 +112,10 @@ def load_yahoo(cache: Cache, health: Health, force: bool = False, live_ttl: floa
     chunks = [symbols[i:i + 20] for i in range(0, len(symbols), 20)]
     hist, live, stale = {}, {}, False
     for i, ch in enumerate(chunks):
-        h, st1 = cache.get_or_fetch(f"yahoo/hist_{i}_{len(ch)}", 12 * 60, lambda ch=ch: _spark(ch, "3y"), health, "Yahoo Finance (prices)", force)
-        lv, st2 = cache.get_or_fetch(f"yahoo/live_{i}_{len(ch)}", live_ttl, lambda ch=ch: _spark(ch, "5d"), health, "Yahoo Finance (prices)", force)
+        # keyed by the symbols themselves, so adding a name to the watchlist never serves another chunk's cached prices
+        key = f"{i}_{zlib.crc32(','.join(ch).encode()):08x}"
+        h, st1 = cache.get_or_fetch(f"yahoo/hist_{key}", 12 * 60, lambda ch=ch: _spark(ch, "3y"), health, "Yahoo Finance (prices)", force)
+        lv, st2 = cache.get_or_fetch(f"yahoo/live_{key}", live_ttl, lambda ch=ch: _spark(ch, "5d"), health, "Yahoo Finance (prices)", force)
         hist.update(h or {})
         live.update(lv or {})
         stale = stale or st1 or st2
@@ -340,19 +343,53 @@ def parse_fdic_list(raw: bytes) -> list[dict]:
     return out
 
 
+FDIC_API = "https://api.fdic.gov/banks/failures"
+KEEP_CAPS = {"FSB", "SSB", "NA", "USA", "LLC", "FSA", "II", "III", "IV"}
+SMALL_WORDS = {"and", "of", "the", "in", "at", "for"}
+
+
+def bank_case(name: str | None) -> str:
+    """'FIRST-CITIZENS BANK&TRUST CO' -> 'First-Citizens Bank & Trust Co' (the FDIC API spells names in capitals)."""
+    s = re.sub(r"\s*&\s*", " & ", (name or "").strip())
+
+    def word(m):
+        w = m.group(0)
+        if w.upper() in KEEP_CAPS:
+            return w
+        return w.lower() if m.start() > 0 and w.lower() in SMALL_WORDS else w.capitalize()
+    return re.sub(r"[A-Za-z]+", word, s)
+
+
+def parse_fdic_api(rows: list[dict]) -> list[dict]:
+    """BankFind failure records -> the same rows the FDIC's downloadable list gave, newest first."""
+    out = []
+    for r in rows or []:
+        d = r.get("data", r)
+        try:
+            closed = dt.datetime.strptime(str(d.get("FAILDATE")), "%m/%d/%Y").date()
+        except ValueError:
+            continue
+        city, _, st = (d.get("CITYST") or "").partition(",")
+        out.append({"bank": bank_case(d.get("NAME")), "city": bank_case(d.get("CITY") or city),
+                    "state": (d.get("PSTALP") or st).strip(), "cert": str(d.get("CERT") or ""),
+                    "acquirer": bank_case(d.get("BIDNAME")), "closed": closed.isoformat()})
+    out.sort(key=lambda x: x["closed"], reverse=True)
+    return out
+
+
 def load_fdic(cache: Cache, health: Health, force: bool = False) -> dict:
+    """US bank failures from the FDIC's BankFind API: the bank, where and when, who took it over, and its size and
+    estimated cost to the deposit insurance fund once the FDIC publishes them. (The FDIC's downloadable list now
+    refuses automated requests, so it is no longer used.)"""
     yr = utcnow().year
 
-    def lst():
-        return parse_fdic_list(fetch("https://www.fdic.gov/bank-failures/download-data.csv"))
-
     def api():
-        url = f"https://banks.data.fdic.gov/api/failures?filters=FAILYR%3A%5B{yr - 3}%20TO%20{yr}%5D&limit=200&fields=CERT,NAME,FAILDATE,QBFASSET,QBFDEP,COST,CITYST"
-        rows = fetch_json(url).get("data") or []
-        return {str(r["data"].get("CERT")): r["data"] for r in rows}
-    failures, _ = cache.get_or_fetch("fdic/list", 360, lst, health, "FDIC failed bank list", force)
-    details, _ = cache.get_or_fetch("fdic/api", 720, api, health, "FDIC BankFind API", force)
-    return {"list": failures or [], "details": details or {}}
+        url = (f"{FDIC_API}?filters=FAILYR%3A%5B{yr - 3}%20TO%20{yr}%5D&limit=200&sort_by=FAILDATE&sort_order=DESC"
+               "&fields=CERT,NAME,CITY,CITYST,PSTALP,FAILDATE,QBFASSET,QBFDEP,COST,BIDNAME")
+        return fetch_json(url).get("data") or []
+    rows, _ = cache.get_or_fetch("fdic/failures", 360, api, health, "FDIC BankFind API", force)
+    rows = rows or []
+    return {"list": parse_fdic_api(rows), "details": {str(r["data"].get("CERT")): r["data"] for r in rows if r.get("data")}}
 
 
 # ---------------------------------------------------------------- CFTC positioning (Traders in Financial Futures)

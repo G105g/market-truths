@@ -2,7 +2,7 @@
 ; Installs for the current Windows user only, so no administrator rights are needed.
 
 #ifndef AppVersion
-  #define AppVersion "1.1.0"
+  #define AppVersion "1.2.0"
 #endif
 #define AppName "Market Truths"
 #define AppExe "MarketTruths.exe"

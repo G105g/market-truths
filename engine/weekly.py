@@ -1,10 +1,14 @@
 """Week in Review: a weekly report built from the same data files and fixed rules as the app. No AI writes it.
 
-    python -m engine.weekly --data site/data --cache cache --out reports
+    python -m engine.weekly --data site/data --cache cache --out reports            # the week's final report
+    python -m engine.weekly --data site/data --cache cache --out reports --rolling  # the latest one, rebuilt daily
 
 Writes reports/<last-day>.html (one self-contained page, no scripts), reports/<last-day>.pdf when a
 Chromium browser (Chrome or Edge) is available, and updates reports/index.json for the Reports page.
-Every sentence is a fixed template filled in with numbers from the data files.
+With --rolling it writes reports/latest.html and .pdf (the seven days to today; on a weekend, the full week
+just ended, which is also kept as that week's final report).
+Facts only: what moved, what was released, what happened and what is scheduled. No forecasts, no odds and
+no bull or bear case. Every sentence is a fixed template filled in with numbers from the data files.
 """
 from __future__ import annotations
 
@@ -32,7 +36,6 @@ CURRENCY = {"USD": "$", "KRW": "\u20a9", "JPY": "\u00a5", "EUR": "\u20ac", "GBP"
 KEY_MARKETS = ["^GSPC", "^IXIC", "^DJI", "^RUT", "^SOX", "^VIX", "^TNX", "^TYX", "BZ=F", "GC=F", "DX-Y.NYB",
                "BTC-USD", "HYG", "KRE", "BIZD", "^KS11", "^N225"]
 MOVER_GROUPS = {"ai", "memory", "privcredit", "banks", "credit", "sector"}
-LEAN_TEXT = {"up": "Leans up", "down": "Leans down", "even": "Toss-up"}
 
 
 # ---------------------------------------------------------------- formatting
@@ -198,10 +201,6 @@ tr { break-inside: avoid; }
 .up { color: var(--up); white-space: nowrap; }
 .down { color: var(--down); white-space: nowrap; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
-.lvl { white-space: nowrap; }
-.lvl i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px; vertical-align: 0; }
-.lvl[data-l="Severe"] i { background: #dc3c3d; } .lvl[data-l="Elevated"] i { background: #f18a59; }
-.lvl[data-l="Watch"] i { background: #fbb315; } .lvl[data-l="Calm"] i { background: #0aac23; }
 ol.stories { margin: 0; padding-left: 20px; } ol.stories li { margin-bottom: 7px; }
 .note { background: var(--soft); border-radius: 8px; padding: 10px 12px; font-size: 12px; color: var(--ink-2); margin-top: 18px; }
 footer { margin-top: 28px; font-size: 12px; color: var(--ink-2); border-top: 1px solid var(--line); padding-top: 10px; }
@@ -212,8 +211,44 @@ footer { margin-top: 28px; font-size: 12px; color: var(--ink-2); border-top: 1px
 """
 
 
-def level(lv: str | None) -> str:
-    return f'<span class="lvl" data-l="{esc(lv or "")}"><i aria-hidden="true"></i>{esc(lv or "n/a")}</span>'
+def reading(v, s: dict) -> str:
+    """An official figure in its own units, e.g. 3.3% from a year earlier, -6k from the month before, $6.54T."""
+    if v is None:
+        return "n/a"
+    u, dp = s.get("unit") or "", s.get("dp", 1)
+    if s.get("display") == "yoy":
+        return f"{num(v, 1)}% from a year earlier"
+    if s.get("display") == "change":
+        return f"{signed(v, 0)}{u} from the month before"
+    if u.startswith("$"):
+        return f"${num(v, dp)}{u[1:]}"
+    return f"{num(v, dp)}{'' if u in ('', '%', 'k', 'M') else ' '}{u}"
+
+
+def obs_label(d: str, freq: str | None) -> str:
+    """The period an official figure covers: Nov 2026, Q3 2026, or the week ending a day."""
+    x = dt.date.fromisoformat(d)
+    if freq == "M":
+        return f"{MON3[x.month - 1]} {x.year}"
+    if freq == "Q":
+        return f"Q{(x.month - 1) // 3 + 1} {x.year}"
+    if freq == "W":
+        return f"week of {mdy(x, False)}"
+    return mdy(x)
+
+
+def released(cache: Cache | None, L: dict, start_utc: dt.datetime, now: dt.datetime) -> list[dict]:
+    """Official weekly, monthly and quarterly figures that first appeared during the period. The engine notes the
+    time each series shows a new date (cache state/lastdates); daily series are left out."""
+    st = (cache.load("state/lastdates") if cache else None) or {}
+    S = L.get("series") or {}
+    out = []
+    for sid, x in st.items():
+        seen, s = parse_iso((x or {}).get("seen")), S.get(sid)
+        if seen and s and not s.get("missing") and s.get("freq") in ("W", "M", "Q") and start_utc <= seen <= now:
+            out.append({**s, "seen": seen})
+    out.sort(key=lambda s: (s["seen"], s["name"]))
+    return out
 
 
 def table(head: list[str], rows: list[list[str]], left: int = 1, hide: set[int] | None = None) -> str:
@@ -225,18 +260,8 @@ def table(head: list[str], rows: list[list[str]], left: int = 1, hide: set[int] 
 
 
 def summary_lines(L: dict, O: dict | None, week_ago: dict | None) -> list[str]:
-    M, S = L.get("markets", {}), L.get("score", {})
+    M = L.get("markets", {})
     out = []
-    ov, ov4 = S.get("overall"), S.get("overall_4w")
-    lv = next((x["name"] for x in sorted(S.get("levels", []), key=lambda x: -x["min"]) if ov is not None and ov >= x["min"]), None)
-    if ov is not None:
-        s = f"The headwinds score stands at <b>{ov} of 100</b>{f' ({esc(lv)})' if lv else ''}"
-        if week_ago and week_ago.get("overall") is not None:
-            d = ov - week_ago["overall"]
-            s += f", {'up ' + str(d) if d > 0 else 'down ' + str(-d) if d < 0 else 'unchanged'} from {week_ago['overall']} a week earlier"
-        if ov4 is not None:
-            s += f"; four weeks ago it was {ov4}"
-        out.append(s + ".")
     spx = M.get("^GSPC")
     if spx and spx.get("w1") is not None:
         s = f"The S&amp;P 500 {'rose' if spx['w1'] > 0 else 'fell' if spx['w1'] < 0 else 'was flat'}"
@@ -281,16 +306,13 @@ def summary_lines(L: dict, O: dict | None, week_ago: dict | None) -> list[str]:
                          else f"the {name} is at its peak")
     if parts:
         out.append(parts[0][0].upper() + "; ".join(parts)[1:] + ".")
-    if O and O.get("windows"):
-        w6 = next((w for w in O["windows"] if w["months"] == 6), None)
-        if w6:
-            out.append(f"From history: in the {w6['match']['n']} past months most like this one, the S&amp;P 500 was higher "
-                       f"6 months later {w6['match']['p_up']:.0f}% of the time, against {w6['all']['p_up']:.0f}% for all months since 1928.")
     return out
 
 
-def build_html(L: dict, O: dict | None, news: dict, cache: Cache | None, now: dt.datetime, today: dt.date) -> tuple[str, dict]:
+def build_html(L: dict, O: dict | None, news: dict, cache: Cache | None, now: dt.datetime, today: dt.date,
+               rolling: bool = False) -> tuple[str, dict]:
     start, end = period(today)
+    so_far = rolling and today.weekday() < 5  # a weekday's report covers the seven days to today
     start_utc = dt.datetime.combine(start, dt.time(5, 0), tzinfo=dt.timezone.utc)  # about midnight Eastern
     title = f"Week in Review: {span_label(start, end)}"
     M = L.get("markets", {})
@@ -310,21 +332,35 @@ def build_html(L: dict, O: dict | None, news: dict, cache: Cache | None, now: dt
     if tiles:
         parts.append('<div class="tiles">' + "".join(tiles) + "</div>")
 
-    # scoreboard
-    S = L.get("score") or {}
-    rows = []
-    for p in sorted(S.get("pillars", []), key=lambda p: -(p.get("score") or 0)):
-        wk = (week_ago or {}).get("score", {}).get(p["key"])
-        d1 = None if wk is None or p.get("score") is None else p["score"] - wk
-        d4 = None if p.get("score_4w") is None or p.get("score") is None else p["score"] - p["score_4w"]
-        rows.append([esc(p["title"]), f"<b>{p['score'] if p.get('score') is not None else 'n/a'}</b>", level(p.get("level")),
-                     signed(d1, 0), signed(d4, 0)])
-    head = ["Pillar", "Score", "Level", "vs 1 week", "vs 4 weeks"]
-    if not week_ago:  # no snapshot from a week ago yet (the first week after setup)
-        head.pop(3)
-        rows = [r[:3] + r[4:] for r in rows]
-    parts.append("<h2>Headwinds scoreboard</h2><p class=\"small muted\">Each pillar averages fixed rules: 0 = no pressure, "
-                 "100 = extreme. Changes are in points.</p>" + table(head, rows))
+    # what happened: official figures released, bank failures and company filing flags in the period
+    parts.append("<h2>What happened</h2>")
+    rel = released(cache, L, start_utc, now)
+    if rel:
+        rows = [[mdy(to_et(r["seen"]).date(), False), esc(r["name"]), esc(obs_label(r["date"], r.get("freq"))),
+                 f"<b>{esc(reading(r.get('value'), r))}</b>", esc(reading(r.get("prev"), r))] for r in rel]
+        parts.append("<h3>Official figures released</h3><p class=\"small muted\">Weekly, monthly and quarterly series that "
+                     "published a new figure during these days (FRED, from the agencies that publish them).</p>"
+                     + table(["First seen", "Measure", "Period", "Reading", "Before"], rows, left=3, hide={4}))
+    fed = L.get("fed_range")
+    if fed:
+        parts.append(f"<p><b>Fed funds target range:</b> {esc(fed)}.</p>")
+    fails = [f for f in (L.get("failures") or []) if start.isoformat() <= f.get("closed", "") <= end.isoformat()]
+    n_year = sum(1 for f in (L.get("failures") or []) if f.get("closed", "")[:4] == str(end.year))
+    if fails:
+        rows = [[mdy(f["closed"], False), esc(f.get("bank", "")), esc(f"{f.get('city', '')}, {f.get('state', '')}"),
+                 "n/a" if f.get("assets_k") is None else f"${num(f['assets_k'] / 1e6, 2)}B", esc(f.get("acquirer") or "")]
+                for f in fails]
+        parts.append(f"<h3>US bank failures</h3><p class=\"small muted\">{n_year} so far in {end.year} (FDIC).</p>"
+                     + table(["Closed", "Bank", "Where", "Assets", "Taken over by"], rows, left=3, hide={4}))
+    else:
+        parts.append(f"<p><b>US bank failures:</b> none in these days; {n_year} so far in {end.year} (FDIC).</p>")
+    flags = [f for f in ((L.get("filings") or {}).get("flags") or []) if f.get("kind") != "overdue"
+             and start.isoformat() <= f.get("date", "") <= end.isoformat()]
+    if flags:
+        rows = [[mdy(f["date"], False), esc(f["company"]) + f' <span class="small muted">{esc(f["ticker"])}</span>', esc(f["form"]),
+                 (f'<a href="{esc(f["url"])}">' + esc(f["text"]) + "</a>") if f.get("url") else esc(f["text"])] for f in flags]
+        parts.append("<h3>Company filings flagged</h3><p class=\"small muted\">Late-filing notices and notable 8-K items from "
+                     "the companies this report tracks (SEC EDGAR).</p>" + table(["Filed", "Company", "Form", "What it is"], rows, left=4))
 
     # markets
     rows = []
@@ -340,18 +376,16 @@ def build_html(L: dict, O: dict | None, news: dict, cache: Cache | None, now: dt
     up = sorted(movers, key=lambda m: -m["w1"])[:6]
     down = sorted(movers, key=lambda m: m["w1"])[:6]
     mk = lambda ms: table(["Name", "Last", "Week"], [[esc(m["name"]), esc(price_text(m)), week_change(m)] for m in ms])  # noqa: E731
-    parts.append("<h3>Biggest moves in the watchlists this week</h3><div class=\"two\"><div>" + mk(up) + "</div><div>" + mk(down) + "</div></div>")
+    parts.append("<h3>Biggest rises and falls in the watchlists</h3><div class=\"two\"><div>" + mk(up) + "</div><div>" + mk(down) + "</div></div>")
 
     # AI and memory
     rows = []
-    for m in sorted([m for m in M.values() if m.get("group") in ("ai", "memory")], key=lambda m: m.get("off_peak") or 0):
+    for m in sorted([m for m in M.values() if m.get("group") in ("ai", "memory")], key=lambda m: -(m.get("w1") or 0)):
         rows.append([esc(m["name"]) + f' <span class="small muted">{"memory" if m["group"] == "memory" else "AI"}</span>',
-                     esc(price_text(m)), week_change(m), chg(m.get("off_peak")),
-                     "n/a" if m.get("to_peak") is None else "at peak" if m["to_peak"] < 0.05 else pct(m["to_peak"]),
-                     chg(m.get("y1"))])
-    parts.append("<h2>AI and memory stocks</h2><p class=\"small muted\">Sorted by distance from each stock's 3-year high. "
-                 "\u201cTo regain peak\u201d is the gain needed to get back to that high.</p>"
-                 + table(["Name", "Last", "Week", "From peak", "To regain peak", "1 year"], rows, hide={4, 5}))
+                     esc(price_text(m)), week_change(m), chg(m.get("y1")), chg(m.get("off_peak"))])
+    parts.append("<h2>AI and memory stocks</h2><p class=\"small muted\">Sorted by the week\u2019s change. Last column: "
+                 "distance from each stock\u2019s 3-year high.</p>"
+                 + table(["Name", "Last", "Week", "1 year", "From 3-year high"], rows, hide={3}))
 
     # economy
     cal = L.get("calendar") or []
@@ -359,34 +393,11 @@ def build_html(L: dict, O: dict | None, news: dict, cache: Cache | None, now: dt
     rows = [[f"{mdy(c['date'], False)}", esc(c.get("time_et") or c.get("when_text") or ""), esc(c["title"])] for c in done]
     parts.append("<h2>Economy</h2>")
     if rows:
-        parts.append("<h3>On the calendar this week</h3>" + table(["Day", "Time ET", "Event"], rows, left=3))
+        parts.append("<h3>Scheduled events in these days</h3>" + table(["Day", "Time ET", "Event"], rows, left=3))
     rows = [[esc(t["label"]), f"<b>{esc(t.get('value', 'n/a'))}</b>", esc(t.get("sub") or ""),
              mdy(t.get("date")) if t.get("date") else ""] for t in (L.get("tiles") or [])]
     if rows:
         parts.append("<h3>Latest readings</h3>" + table(["Measure", "Latest", "Context", "As of"], rows, left=1, hide={2}))
-
-    # odds
-    if O:
-        rows = []
-        for w in O["windows"]:
-            a, b = w["match"], w["all"]
-            rows.append([f"{w['months']} month{'s' if w['months'] > 1 else ''}",
-                         f"{a['p_up']:.0f}% <span class=\"muted\">({b['p_up']:.0f}%)</span>",
-                         f"{a['p_drop10']:.0f}% <span class=\"muted\">({b['p_drop10']:.0f}%)</span>",
-                         f"{a['p_rally10']:.0f}% <span class=\"muted\">({b['p_rally10']:.0f}%)</span>",
-                         f"{a['p_high']:.0f}% <span class=\"muted\">({b['p_high']:.0f}%)</span>",
-                         f"{a['p_bear']:.0f}% <span class=\"muted\">({b['p_bear']:.0f}%)</span>"])
-        parts.append(f"<h2>Odds from history</h2><p class=\"small muted\">What the S&amp;P 500 did next after the {O.get('k', 30)} past "
-                     "month-ends most like today, by seven fixed measures. In brackets: all months since 1928. Counts of past cases, "
-                     "not a forecast.</p>"
-                     + table(["Looking ahead", "Higher at the end", "Another 10% drop", "A 10% rally", "New record", "Bear market"], rows))
-        rows = []
-        for c in (O.get("radar") or [])[:6]:
-            note = " (rest of month)" if c.get("rest_from") else ""
-            rows.append([esc(c["label"]) + note, f"{c['p_up']:.0f}%", esc(LEAN_TEXT.get(c.get("lean"), "")),
-                         f"{c['hist']['p_up']:.0f}%", f"{c['match']['p_up']:.0f}%"])
-        parts.append("<h3>Month radar: odds each month ends higher</h3>"
-                     + table(["Month", "Blend", "Lean", "Every year since 1928", "Year after the matches"], rows))
 
     # news
     stories = week_stories(cache, news, start_utc, now)
@@ -429,6 +440,7 @@ def build_html(L: dict, O: dict | None, news: dict, cache: Cache | None, now: dt
           "Yahoo Finance prices and about 40 news feeds.</div>")
 
     live = f' Live pages: <a href="{esc(pages)}">{esc(pages)}</a>.' if pages else ""
+    kicker = f" \u00b7 the seven days to {DAYS[today.weekday()]}, updated daily" if so_far else ""
     body = "\n".join(parts)
     page = f"""<!DOCTYPE html>
 <html lang="en">
@@ -437,25 +449,27 @@ def build_html(L: dict, O: dict | None, news: dict, cache: Cache | None, now: dt
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
 <meta name="referrer" content="no-referrer">
+<base target="_blank">
 <title>{esc(title)} \u00b7 Market Truths</title>
 <style>{CSS}</style>
 </head>
 <body>
 <header class="mast"><div class="wrap">
-<div class="kicker">Market Truths \u00b7 Week in Review</div>
+<div class="kicker">Market Truths \u00b7 Week in Review{esc(kicker)}</div>
 <h1>{esc(span_label(start, end))}</h1>
-<p class="dek">Built {esc(when_et(now))} from public data by fixed rules. No AI wrote this report. Not investment advice.</p>
+<p class="dek">Built {esc(when_et(now))} from public data by fixed rules. No AI wrote this report. Facts only: what moved, what
+was released, what happened and what is scheduled. No forecasts and no bull or bear case. Not investment advice.</p>
 </div></header>
 <main class="wrap">
 {body}
 <footer>Market Truths {esc(__version__)}. Every sentence above is a fixed template filled in with numbers from the data; nothing
 is written by AI. The program code was written with the help of Claude, an AI model made by Anthropic; Anthropic (ANT) is
-tracked here by the same rules as every other company. Past patterns do not predict future results.{live}</footer>
+tracked here by the same rules as every other company.{live}</footer>
 </main>
 </body>
 </html>
 """
-    entry = {"title": title, "week_start": start.isoformat(), "week_end": end.isoformat(), "built": iso(now)}
+    entry = {"title": title, "week_start": start.isoformat(), "week_end": end.isoformat(), "built": iso(now), "so_far": so_far}
     return page, entry
 
 
@@ -482,47 +496,63 @@ def print_pdf(html_path: Path, pdf_path: Path) -> bool:
                "--no-pdf-header-footer", "--print-to-pdf-no-header", f"--print-to-pdf={pdf_path}", html_path.absolute().as_uri()]
         if sys.platform.startswith("linux"):
             cmd.insert(1, "--no-sandbox")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console window from the Windows program
         try:
-            subprocess.run(cmd, check=True, timeout=180, capture_output=True)
+            subprocess.run(cmd, check=True, timeout=180, capture_output=True, creationflags=flags)
         except (OSError, subprocess.SubprocessError):
             return False
     return pdf_path.exists() and pdf_path.stat().st_size > 2000
 
 
-def update_index(out: Path, entry: dict) -> dict:
+def update_index(out: Path, entry: dict | None, latest: dict | None = None) -> dict:
+    """reports: one entry per week's final report, newest first. latest: the report rebuilt daily (kept as it is
+    when not given)."""
     p = out / "index.json"
     try:
         idx = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         idx = {}
-    reports = [r for r in idx.get("reports", []) if r.get("html") != entry["html"]]
-    reports.append(entry)
-    reports.sort(key=lambda r: r.get("week_end", ""), reverse=True)
-    idx = {"updated": entry["built"], "reports": reports}
+    reports = idx.get("reports", [])
+    if entry:
+        reports = [r for r in reports if r.get("html") != entry["html"]] + [entry]
+        reports.sort(key=lambda r: r.get("week_end", ""), reverse=True)
+    idx = {"updated": (latest or entry or {}).get("built") or idx.get("updated"), "latest": latest or idx.get("latest"),
+           "reports": reports}
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(idx, indent=1, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, p)
     return idx
 
 
-def run(data: Path, cache_dir: Path | None, out: Path, pdf: bool = True, today: dt.date | None = None) -> dict:
+def run(data: Path, cache_dir: Path | None, out: Path, pdf: bool = True, today: dt.date | None = None,
+        rolling: bool = False) -> dict:
+    """Writes the week's final report (<last-day>.html), or with rolling the latest one (latest.html), which on a
+    weekend is the full week just ended and is kept as that week's final report as well."""
     L = json.loads((data / "latest.json").read_text(encoding="utf-8"))
     O = json.loads((data / "odds.json").read_text(encoding="utf-8")) if (data / "odds.json").exists() else None
     news = json.loads((data / "news.json").read_text(encoding="utf-8")) if (data / "news.json").exists() else {}
     cache = Cache(str(cache_dir)) if cache_dir and Path(cache_dir).exists() else None
     now = utcnow()
     today = today or to_et(now).date()
-    page, entry = build_html(L, O, news, cache, now, today)
+    page, entry = build_html(L, O, news, cache, now, today, rolling)
     out.mkdir(parents=True, exist_ok=True)
-    name = entry["week_end"]
-    html_path = out / f"{name}.html"
-    html_path.write_text(page, encoding="utf-8")
-    entry["html"] = html_path.name
-    entry["pdf"] = None
-    if pdf and print_pdf(html_path, out / f"{name}.pdf"):
-        entry["pdf"] = f"{name}.pdf"
-    update_index(out, entry)
-    return entry
+    first = "latest" if rolling else entry["week_end"]
+    html_path = out / f"{first}.html"
+    tmp = html_path.with_suffix(".tmp")
+    tmp.write_text(page, encoding="utf-8")
+    os.replace(tmp, html_path)
+    made_pdf = bool(pdf) and print_pdf(html_path, out / f"{first}.pdf")
+    final = None
+    if not rolling or not entry["so_far"]:
+        name = entry["week_end"]
+        if rolling:
+            shutil.copyfile(html_path, out / f"{name}.html")
+            if made_pdf:
+                shutil.copyfile(out / f"{first}.pdf", out / f"{name}.pdf")
+        final = {**entry, "html": f"{name}.html", "pdf": f"{name}.pdf" if made_pdf else None}
+    latest = {**entry, "html": "latest.html", "pdf": "latest.pdf" if made_pdf else None} if rolling else None
+    update_index(out, final, latest)
+    return latest or final
 
 
 def main(argv=None) -> int:
@@ -531,11 +561,13 @@ def main(argv=None) -> int:
     ap.add_argument("--cache", default="cache")
     ap.add_argument("--out", default="reports")
     ap.add_argument("--no-pdf", action="store_true")
+    ap.add_argument("--rolling", action="store_true", help="write the latest report (latest.html), rebuilt daily")
     ap.add_argument("--today", help="YYYY-MM-DD in Eastern time (default: today)")
     a = ap.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    entry = run(Path(a.data), Path(a.cache), Path(a.out), not a.no_pdf, dt.date.fromisoformat(a.today) if a.today else None)
+    entry = run(Path(a.data), Path(a.cache), Path(a.out), not a.no_pdf, dt.date.fromisoformat(a.today) if a.today else None,
+                a.rolling)
     print(json.dumps(entry, indent=1))
     return 0
 

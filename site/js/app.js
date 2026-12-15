@@ -6,12 +6,19 @@
   const app = MT.app = {};
 
   const NAV = [
-    { id: 'overview', label: 'Overview', icon: 'home', pages: [['overview', 'Overview']] },
-    { id: 'economy', label: 'Economy', icon: 'bank', pages: [['fed', 'Fed and rates'], ['yields', 'Treasury yields'], ['inflation', 'Inflation'], ['jobs', 'Jobs and growth'], ['credit', 'Credit and banks']] },
+    { id: 'overview', label: 'Overview', icon: 'home', tab: true, pages: [['overview', 'Overview']] },
+    { id: 'indices', label: 'Indices', icon: 'candles', tab: true, pages: [['indices', 'S&P 500, Dow, Nasdaq']] },
+    { id: 'yields', label: 'Yields', icon: 'pct', tab: true, pages: [['yields', 'Treasury yields']] },
+    { id: 'credit', label: 'Credit', icon: 'credit', tab: true, pages: [['credit', 'Credit markets']] },
+    { id: 'calendar', label: 'Calendar', icon: 'cal', tab: true, pages: [['calendar', 'Key dates'], ['earnings', 'Earnings'], ['events', 'All events']] },
+    { id: 'economy', label: 'Economy', icon: 'bank', pages: [['fed', 'Fed and rates'], ['inflation', 'Inflation'], ['jobs', 'Jobs and growth']] },
     { id: 'markets', label: 'Markets', icon: 'chart', pages: [['odds', 'Odds and month radar'], ['ai', 'AI ecosystem'], ['memory', 'Memory and chips'], ['sentiment', 'Sentiment'], ['lens', '150-year lens']] },
-    { id: 'news', label: 'News', icon: 'news', pages: [['news', 'News'], ['calendar', 'Calendar'], ['earnings', 'Earnings']] },
+    { id: 'news', label: 'News', icon: 'news', tab: true, pages: [['news', 'News']] },
     { id: 'more', label: 'More', icon: 'more', pages: [['reports', 'Weekly reports'], ['sources', 'Sources and method'], ['about', 'Install and share']] },
   ];
+  // on a phone the bottom bar holds the sections marked tab; More opens a page listing every section
+  const MENU = { id: 'menu', label: 'More', icon: 'more', pages: [['menu', 'All sections']] };
+  app.nav = NAV;
   const PAGE_PILLAR = { fed: ['fed'], yields: ['fed'], inflation: ['inflation', 'energy'], jobs: ['jobs'], credit: ['credit', 'banks'], ai: ['ai'], memory: ['semis'], sentiment: ['volatility'], lens: ['valuation'] };
   const ICONS = {
     home: 'M3 10.5 12 3l9 7.5M5 9v11h5v-6h4v6h5V9',
@@ -19,6 +26,10 @@
     chart: 'M4 4v16h16M8 15l3.5-4 3 2.5L20 7',
     news: 'M5 4h12v16H6a1 1 0 0 1-1-1zM17 8h2v11a1 1 0 0 1-1 1M8 8h6M8 12h6M8 16h4',
     more: 'M5 12h.01M12 12h.01M19 12h.01',
+    candles: 'M7 3v3M7 18v3M5 6h4v12H5zM17 5v4M17 15v4M15 9h4v6h-4z',
+    credit: 'M3 6.5h18v11H3zM3 10.5h18M6.5 14.5h4',
+    cal: 'M4 6h16v14H4zM4 10.5h16M8.5 3.5v4M15.5 3.5v4M8 14h2M14 14h2M8 17h2',
+    pct: 'M19 5 5 19M7 4.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5zM17 14.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5z',
     refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6',
     share: 'M12 15V3M7 8l5-5 5 5M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6',
     download: 'M12 3v12M7 10l5 5 5-5M5 21h14',
@@ -29,7 +40,7 @@
     svg('rect', { width: 32, height: 32, rx: 7, fill: '#ffffff', 'fill-opacity': '0.1' }),
     svg('rect', { x: 7, y: 17, width: 4, height: 8, rx: 1, fill: '#fff' }), svg('rect', { x: 14, y: 11, width: 4, height: 14, rx: 1, fill: '#fff' }),
     svg('rect', { x: 21, y: 14, width: 4, height: 11, rx: 1, fill: '#fff' }), svg('path', { d: 'M5 9.5 27 6', stroke: '#f47230', 'stroke-width': 2.4, 'stroke-linecap': 'round' }));
-  const groupOf = (page) => NAV.find((g) => g.pages.some((p) => p[0] === page)) || NAV[0];
+  const groupOf = (page) => page === 'menu' ? MENU : NAV.find((g) => g.pages.some((p) => p[0] === page)) || NAV[0];
   const titleOf = (page) => (groupOf(page).pages.find((p) => p[0] === page) || [null, 'Overview'])[1];
 
   let els = {};
@@ -81,10 +92,13 @@
     const m = MT.state.latest?.meta;
     if (m) els.side.append(h('div', { class: 'foot' }, `Version ${m.version}`, h('br'), 'Not investment advice.'));
     MT.clear(els.tabs);
+    const tabs = NAV.filter((g) => g.tab);
+    els.tabs.style.setProperty('--tabs', tabs.length + 1);
     const cg = groupOf(current);
-    for (const g of NAV) {
+    for (const g of tabs) {
       els.tabs.append(h('a', { href: '#/' + (g.id === cg.id ? g.pages[0][0] : (app.lastIn[g.id] || g.pages[0][0])), 'aria-current': g.id === cg.id ? 'true' : null }, icon(g.icon), g.label));
     }
+    els.tabs.append(h('a', { href: '#/menu', 'aria-current': cg.tab ? null : 'true' }, icon('more'), 'More'));
     MT.clear(els.sub);
     if (cg.pages.length > 1) for (const [id, label] of cg.pages) els.sub.append(h('a', { href: '#/' + id, 'aria-current': id === current ? 'page' : null }, label));
   }
@@ -168,7 +182,7 @@
   // New data arrives quietly: the page is redrawn in place once the reader pauses (no click, key, scroll or
   // pointer movement for a few seconds, no menu or text box in use), keeping the scroll position, open
   // sections and sideways-scrolled tables. Only files whose fingerprint changed are fetched again.
-  const DATASETS = ['charts_macro', 'charts_markets', 'news', 'odds', 'yields', 'lens'];
+  const DATASETS = ['charts_macro', 'charts_markets', 'news', 'odds', 'yields', 'lens', 'indexes'];
   let inUse = new Set(); // files the page on screen asked for
   let lastInput = 0, pointerIsDown = false, quietTimer = null, quietPending = false;
   const touched = () => { lastInput = Date.now(); };
@@ -238,11 +252,11 @@
     MT.toast('Building the snapshot…');
     try {
       await MT.need('charts_macro', 'charts_markets', 'news');
-      for (const n of ['odds', 'lens', 'yields']) { try { await MT.need(n); } catch (e) { /* snapshot without that page */ } }
+      for (const n of ['odds', 'lens', 'yields', 'indexes']) { try { await MT.need(n); } catch (e) { /* snapshot without that page */ } }
       const files = ['css/app.css', 'js/core.js', 'js/charts.js', 'js/pages.js', 'js/app.js'];
       const [css, ...js] = await Promise.all(files.map((f) => fetch(f, { cache: 'no-cache' }).then((r) => { if (!r.ok) throw new Error(f); return r.text(); })));
       const S = MT.state;
-      const data = { latest: S.latest, charts_macro: S.charts_macro, charts_markets: S.charts_markets, news: S.news, odds: S.odds, lens: S.lens, yields: S.yields };
+      const data = { latest: S.latest, charts_macro: S.charts_macro, charts_markets: S.charts_markets, news: S.news, odds: S.odds, lens: S.lens, yields: S.yields, indexes: S.indexes };
       const json = JSON.stringify(data).replace(/</g, '\\u003c').replace(new RegExp('[\\u2028\\u2029]', 'g'), (c) => (c.charCodeAt(0) === 0x2028 ? '\\u2028' : '\\u2029'));
       const safe = (s) => s.replace(/<\/script/gi, '<\\/script');
       const stamp = `${S.latest.meta.today_et} ${fmt.et(S.latest.meta.built)}`;

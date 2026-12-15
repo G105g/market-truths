@@ -67,6 +67,7 @@ Invoke-Checked $py @('-m', 'PyInstaller', '--noconfirm', '--clean', '--log-level
   '--icon', (Join-Path $site 'icons\app.ico'),
   '--version-file', $versionFile,
   '--add-data', "$site;site",
+  '--add-data', "$(Join-Path $root 'engine\data');engine\data",
   '--paths', $root,
   '--exclude-module', 'tkinter',
   '--distpath', $dist, '--workpath', (Join-Path $build 'work'), '--specpath', $build,
